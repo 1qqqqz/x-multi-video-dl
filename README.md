@@ -1,3 +1,7 @@
+<p align="right">
+  <strong>English</strong> | <a href="README.ru.md">Русский</a>
+</p>
+
 # X Multi-Video & Screenshot
 
 Chromium Manifest V3 extension for X (`x.com`) that downloads every video/GIF at maximum bitrate directly in the feed and captures clean, auto-stitched screenshots of tweets, quote-tweets, full threads, and long X Articles — 100% locally, with zero external sites and zero tracking.
@@ -20,6 +24,7 @@ Chromium Manifest V3 extension for X (`x.com`) that downloads every video/GIF at
   - Automatically detects connected threads via X's vertical avatar connector and prompts **Full thread (N)** vs **This tweet only** (copy to clipboard or save PNG).
   - Auto-scrolls and stitches long tweets, threads, and X Articles seamlessly while temporarily hiding sticky headers, Grok/DM drawers, and extension overlays.
   - Left-click copies directly to clipboard; right-click or `Shift+Click` saves a PNG file.
+- **Auto language detection (EN / RU):** automatically matches your X page or browser locale.
 - **100% local:** intercepts X's own GraphQL media metadata in-page with a Syndication fallback — no third-party downloader sites, no telemetry, no remote servers.
 
 ## Install (Chromium / Helium / Chrome / Brave / Edge)

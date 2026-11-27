@@ -6,6 +6,110 @@
 
   let activeMenu = null;
 
+  // Auto-detect UI language: follows X page language first, then browser UI locale (RU vs EN)
+  function getLang() {
+    const pageLang = (document.documentElement?.lang || "").toLowerCase();
+    if (pageLang) {
+      if (pageLang.startsWith("ru")) return "ru";
+      return "en";
+    }
+    const uiLang = (
+      (typeof chrome !== "undefined" && chrome.i18n?.getUILanguage?.()) ||
+      navigator.language ||
+      "en"
+    ).toLowerCase();
+    return uiLang.startsWith("ru") ? "ru" : "en";
+  }
+
+  const I18N = {
+    en: {
+      videoNotLoaded: "Video isn't loaded yet — try again in a second",
+      downloadingFile: (fn) => `Downloading: ${fn}`,
+      downloadFailed: "Failed to start download",
+      videoOf: (idx, total) => `Video #${idx} of ${total}`,
+      downloadGif: "Download GIF (MP4)",
+      chooseQuality: "Choose quality",
+      videosInPost: (n) => `Videos in post: ${n}`,
+      downloadAllMax: (n) => `Download all (${n}) in MAX`,
+      startedDownloads: (ok, total) => `Started downloads: ${ok} of ${total}`,
+      secUnit: "s",
+      videoRow: (idx, dur) => `Video #${idx}${dur}`,
+      playerDlTitle: "Download this video in max quality (right-click for quality picker)",
+      playerQualityTitle: "Choose quality",
+      streamNotFound: "Could not find video stream for this post",
+      pluralTweets: (n) => `${n} ${n === 1 ? "tweet" : "tweets"}`,
+      shotThreadTitle: (n) => `Screenshot · thread (${I18N.en.pluralTweets(n)})`,
+      savePngTitle: "Save PNG to disk",
+      fullThread: (n) => `Full thread (${n})`,
+      onlyThisTweet: "This tweet only",
+      clipboardBadge: "Copy",
+      pngBuildFailed: "Failed to build PNG",
+      kindThread: (n) => `Thread (${I18N.en.pluralTweets(n)})`,
+      kindShot: "Screenshot",
+      savedPng: (kind, w, h, fn) => `${kind} saved (${w}×${h}): ${fn}`,
+      savePngFailed: "Failed to save PNG",
+      copiedThread: (kind, w, h, slices) =>
+        `${kind} (${w}×${h}, ${slices} ${slices === 1 ? "frame" : "frames"}) copied to clipboard`,
+      copiedSingle: (w, h, slices) =>
+        `Screenshot (${w}×${h}, ${slices} ${slices === 1 ? "frame" : "frames"}) copied — right-click 📷 to save PNG`,
+      fallbackSavedPng: (w, h, fn) => `Saved PNG (${w}×${h}): ${fn}`,
+      shotError: (msg) => `Screenshot error: ${msg}`,
+      shotArticleTitle: "Capture full article to clipboard (right-click or Shift+click to save PNG)",
+      shotTweetTitle: "Screenshot tweet to clipboard (for threads: choose single or full thread; right-click to save PNG)",
+      actionDlMulti: (n) => `Download videos from post (${n})`,
+      actionDlSingle: "Download video",
+      videoNotInCache: "Video not found in tweet data — try the button on the player itself",
+    },
+    ru: {
+      videoNotLoaded: "Видео ещё не подгрузилось — попробуй ещё раз через секунду",
+      downloadingFile: (fn) => `Скачиваю: ${fn}`,
+      downloadFailed: "Не удалось запустить загрузку",
+      videoOf: (idx, total) => `Видео #${idx} из ${total}`,
+      downloadGif: "Скачать GIF (MP4)",
+      chooseQuality: "Выбери качество",
+      videosInPost: (n) => `Видео в посте: ${n}`,
+      downloadAllMax: (n) => `Скачать все (${n}) в MAX`,
+      startedDownloads: (ok, total) => `Запущено скачивание: ${ok} из ${total}`,
+      secUnit: "с",
+      videoRow: (idx, dur) => `Видео #${idx}${dur}`,
+      playerDlTitle: "Скачать это видео в максимальном качестве (ПКМ — выбор качества)",
+      playerQualityTitle: "Выбрать качество",
+      streamNotFound: "Не удалось найти поток видео для этого поста",
+      pluralTweets: (n) => {
+        const mod10 = n % 10;
+        const mod100 = n % 100;
+        if (mod10 === 1 && mod100 !== 11) return `${n} твит`;
+        if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) return `${n} твита`;
+        return `${n} твитов`;
+      },
+      shotThreadTitle: (n) => `Скриншот · тред (${I18N.ru.pluralTweets(n)})`,
+      savePngTitle: "Скачать PNG на диск",
+      fullThread: (n) => `Весь тред (${n})`,
+      onlyThisTweet: "Только этот твит",
+      clipboardBadge: "Буфер",
+      pngBuildFailed: "Не удалось сформировать PNG",
+      kindThread: (n) => `Тред (${I18N.ru.pluralTweets(n)})`,
+      kindShot: "Скрин",
+      savedPng: (kind, w, h, fn) => `${kind} сохранён (${w}×${h}): ${fn}`,
+      savePngFailed: "Не удалось сохранить PNG",
+      copiedThread: (kind, w, h, slices) => `${kind} (${w}×${h}, ${slices} кадр.) скопирован в буфер`,
+      copiedSingle: (w, h, slices) =>
+        `Скрин (${w}×${h}, ${slices} кадр.) скопирован в буфер — ПКМ по 📷 скачать PNG`,
+      fallbackSavedPng: (w, h, fn) => `Сохранён PNG (${w}×${h}): ${fn}`,
+      shotError: (msg) => `Ошибка скриншота: ${msg}`,
+      shotArticleTitle: "Длинный скрин всей статьи в буфер (ПКМ или Shift+клик — скачать PNG)",
+      shotTweetTitle:
+        "Скрин твита в буфер (для треда — выбор: этот твит или весь тред; ПКМ — скачать PNG)",
+      actionDlMulti: (n) => `Скачать видео из поста (${n} шт.)`,
+      actionDlSingle: "Скачать видео",
+      videoNotInCache: "Видео не найдено в данных твита — попробуй кнопку на самом плеере",
+    },
+  };
+
+  function tr() {
+    return I18N[getLang()];
+  }
+
   const DOWNLOAD_SVG = `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>`;
   const CAMERA_SVG = `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>`;
 
@@ -179,22 +283,24 @@
   }
 
   async function downloadSingleVideo(resolved, variantIndex = 0) {
+    const t = tr();
     if (!resolved || !resolved.video) {
-      showToast("Видео ещё не подгрузилось — попробуй ещё раз через секунду", true);
+      showToast(t.videoNotLoaded, true);
       return;
     }
     const variant = resolved.video.variants[variantIndex] || resolved.video.variants[0];
     const filename = buildFilename(resolved.tweet, resolved.video, resolved.indexInTweet, variant);
     const ok = await triggerDownload(variant.url, filename);
     if (ok) {
-      showToast(`Скачиваю: ${filename}`);
+      showToast(t.downloadingFile(filename));
     } else {
-      showToast("Не удалось запустить загрузку", true);
+      showToast(t.downloadFailed, true);
     }
   }
 
   function openQualityMenu(anchorEl, resolved) {
     closeMenu();
+    const t = tr();
     const menu = document.createElement("div");
     menu.className = "xmvdl-menu";
 
@@ -203,10 +309,10 @@
     const total = resolved.tweet?.videos?.length || 1;
     title.textContent =
       total > 1
-        ? `Видео #${resolved.indexInTweet + 1} из ${total}`
+        ? t.videoOf(resolved.indexInTweet + 1, total)
         : resolved.video.isGif
-          ? "Скачать GIF (MP4)"
-          : "Выбери качество";
+          ? t.downloadGif
+          : t.chooseQuality;
     menu.appendChild(title);
 
     resolved.video.variants.forEach((variant, vIdx) => {
@@ -228,19 +334,20 @@
 
   function openMultiTweetMenu(anchorEl, tweet) {
     closeMenu();
+    const t = tr();
     const menu = document.createElement("div");
     menu.className = "xmvdl-menu";
 
     const header = document.createElement("div");
     header.className = "xmvdl-menu-title";
-    header.textContent = `Видео в посте: ${tweet.videos.length}`;
+    header.textContent = t.videosInPost(tweet.videos.length);
     menu.appendChild(header);
 
     // Download ALL button
     const allBtn = document.createElement("button");
     allBtn.type = "button";
     allBtn.className = "xmvdl-menu-item xmvdl-menu-primary";
-    allBtn.innerHTML = `<span>Скачать все (${tweet.videos.length}) в MAX</span><span class="xmvdl-badge">ALL</span>`;
+    allBtn.innerHTML = `<span>${t.downloadAllMax(tweet.videos.length)}</span><span class="xmvdl-badge">ALL</span>`;
     allBtn.addEventListener("click", async (e) => {
       e.preventDefault();
       e.stopPropagation();
@@ -254,7 +361,7 @@
         if (ok) okCount++;
         await new Promise((r) => setTimeout(r, 180));
       }
-      showToast(`Запущено скачивание: ${okCount} из ${tweet.videos.length}`);
+      showToast(tr().startedDownloads(okCount, tweet.videos.length));
     });
     menu.appendChild(allBtn);
 
@@ -264,11 +371,11 @@
 
     tweet.videos.forEach((v, idx) => {
       const best = v.variants[0];
-      const dur = v.durationMs ? ` · ${Math.round(v.durationMs / 1000)}с` : "";
+      const dur = v.durationMs ? ` · ${Math.round(v.durationMs / 1000)}${t.secUnit}` : "";
       const row = document.createElement("button");
       row.type = "button";
       row.className = "xmvdl-menu-item";
-      row.innerHTML = `<span>Видео #${idx + 1}${dur}</span><span class="xmvdl-badge">${best.shortLabel}</span>`;
+      row.innerHTML = `<span>${t.videoRow(idx + 1, dur)}</span><span class="xmvdl-badge">${best.shortLabel}</span>`;
       row.addEventListener("click", (e) => {
         e.preventDefault();
         e.stopPropagation();
@@ -317,13 +424,13 @@
     const dlBtn = document.createElement("button");
     dlBtn.type = "button";
     dlBtn.className = "xmvdl-btn";
-    dlBtn.title = "Скачать это видео в максимальном качестве (ПКМ — выбор качества)";
+    dlBtn.title = tr().playerDlTitle;
     dlBtn.innerHTML = DOWNLOAD_SVG;
 
     const qualityBtn = document.createElement("button");
     qualityBtn.type = "button";
     qualityBtn.className = "xmvdl-btn xmvdl-btn-caret";
-    qualityBtn.title = "Выбрать качество";
+    qualityBtn.title = tr().playerQualityTitle;
     qualityBtn.textContent = "▾";
 
     const resolveWithFallback = async () => {
@@ -369,7 +476,7 @@
       if (resolved) {
         openQualityMenu(qualityBtn, resolved);
       } else {
-        showToast("Не удалось найти поток видео для этого поста", true);
+        showToast(tr().streamNotFound, true);
       }
     });
 
@@ -499,23 +606,16 @@
     return chain;
   }
 
-  function pluralizeTweets(n) {
-    const mod10 = n % 10;
-    const mod100 = n % 100;
-    if (mod10 === 1 && mod100 !== 11) return `${n} твит`;
-    if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) return `${n} твита`;
-    return `${n} твитов`;
-  }
-
   function openScreenshotMenu(anchorEl, singleTarget, threadArticles) {
     closeMenu();
+    const t = tr();
     const menu = document.createElement("div");
     menu.className = "xmvdl-menu";
 
     const count = threadArticles.length;
     const header = document.createElement("div");
     header.className = "xmvdl-menu-title";
-    header.textContent = `Скриншот · тред (${pluralizeTweets(count)})`;
+    header.textContent = t.shotThreadTitle(count);
     menu.appendChild(header);
 
     const makeRow = (label, badgeText, isPrimary, onCopy, onSave) => {
@@ -536,7 +636,7 @@
       const dlBtn = document.createElement("button");
       dlBtn.type = "button";
       dlBtn.className = "xmvdl-menu-icon-btn";
-      dlBtn.title = "Скачать PNG на диск";
+      dlBtn.title = t.savePngTitle;
       dlBtn.innerHTML = DOWNLOAD_SVG;
       dlBtn.addEventListener("click", (e) => {
         e.preventDefault();
@@ -552,8 +652,8 @@
 
     menu.appendChild(
       makeRow(
-        `Весь тред (${count})`,
-        "Буфер",
+        t.fullThread(count),
+        t.clipboardBadge,
         true,
         () => captureScreenshotTargets(threadArticles, false, true),
         () => captureScreenshotTargets(threadArticles, true, true)
@@ -566,8 +666,8 @@
 
     menu.appendChild(
       makeRow(
-        "Только этот твит",
-        "Буфер",
+        t.onlyThisTweet,
+        t.clipboardBadge,
         false,
         () => captureScreenshotTargets([singleTarget], false, false),
         () => captureScreenshotTargets([singleTarget], true, false)
@@ -774,27 +874,28 @@
         ? `x_thread_${author}_${tid}_${targets.length}tweets.png`
         : `x_${isLongArticle ? "article" : "shot"}_${author}_${tid}.png`;
 
+      const t = tr();
       const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
-      if (!blob) throw new Error("Не удалось сформировать PNG");
+      if (!blob) throw new Error(t.pngBuildFailed);
 
-      const kindLabel = isThreadMode ? `Тред (${pluralizeTweets(targets.length)})` : "Скрин";
+      const kindLabel = isThreadMode ? t.kindThread(targets.length) : t.kindShot;
 
       if (saveToDisk) {
         const pngDataUrl = canvas.toDataURL("image/png");
         const ok = await triggerDownload(pngDataUrl, filename);
-        showToast(ok ? `${kindLabel} сохранён (${canvas.width}×${canvas.height}): ${filename}` : "Не удалось сохранить PNG", !ok);
+        showToast(ok ? t.savedPng(kindLabel, canvas.width, canvas.height, filename) : t.savePngFailed, !ok);
       } else {
         try {
           await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
           showToast(
             isThreadMode
-              ? `${kindLabel} (${canvas.width}×${canvas.height}, ${sliceIndex} кадр.) скопирован в буфер`
-              : `Скрин (${canvas.width}×${canvas.height}, ${sliceIndex} кадр.) скопирован в буфер — ПКМ по 📷 скачать PNG`
+              ? t.copiedThread(kindLabel, canvas.width, canvas.height, sliceIndex)
+              : t.copiedSingle(canvas.width, canvas.height, sliceIndex)
           );
         } catch {
           const pngDataUrl = canvas.toDataURL("image/png");
           await triggerDownload(pngDataUrl, filename);
-          showToast(`Сохранён PNG (${canvas.width}×${canvas.height}): ${filename}`);
+          showToast(t.fallbackSavedPng(canvas.width, canvas.height, filename));
         }
       }
     } catch (err) {
@@ -803,7 +904,7 @@
         delete el.dataset.__xmvdlHidden;
       }
       window.scrollTo({ left: origScrollX, top: origScrollY, behavior: "instant" });
-      showToast(`Ошибка скриншота: ${err?.message || err}`, true);
+      showToast(tr().shotError(err?.message || err), true);
     }
   }
 
@@ -825,9 +926,7 @@
     const shotBtn = document.createElement("button");
     shotBtn.type = "button";
     shotBtn.className = "xmvdl-shot-btn";
-    shotBtn.title = isArticle
-      ? "Длинный скрин всей статьи в буфер (ПКМ или Shift+клик — скачать PNG)"
-      : "Скрин твита в буфер (для треда — выбор: этот твит или весь тред; ПКМ — скачать PNG)";
+    shotBtn.title = isArticle ? tr().shotArticleTitle : tr().shotTweetTitle;
     shotBtn.innerHTML = CAMERA_SVG;
 
     shotBtn.addEventListener("click", async (e) => {
@@ -886,7 +985,7 @@
     btn = document.createElement("button");
     btn.type = "button";
     btn.className = "xmvdl-action-btn";
-    btn.title = count > 1 ? `Скачать видео из поста (${count} шт.)` : "Скачать видео";
+    btn.title = count > 1 ? tr().actionDlMulti(count) : tr().actionDlSingle;
     btn.innerHTML = `${DOWNLOAD_SVG}<span class="xmvdl-action-count">${count > 1 ? count : ""}</span>`;
 
     btn.addEventListener("click", async (e) => {
@@ -900,7 +999,7 @@
         btn.classList.remove("xmvdl-busy");
       }
       if (!tweet || tweet.videos.length === 0) {
-        showToast("Видео не найдено в данных твита — попробуй кнопку на самом плеере", true);
+        showToast(tr().videoNotInCache, true);
         return;
       }
       if (tweet.videos.length === 1) {
