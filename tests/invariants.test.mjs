@@ -1315,3 +1315,151 @@ test("XDS screenshot: trims embedded reply composer below action bar and hides s
 
   inst.cleanup();
 });
+
+test("XDS thread detection & virtualizer drift: never merges unrelated next tweet and tracks live Y under scroll jump", async () => {
+  const doc = createFakeDom();
+  const main = doc.createElement("main");
+  const ul = doc.createElement("ul");
+  main.appendChild(ul);
+  doc.body.appendChild(main);
+
+  // Build 3 consecutive tweets:
+  // T1 (top of thread, has downward connector under avatar)
+  // T2 (end of thread, has ONLY upward connector, NO downward connector)
+  // T3 (unrelated next tweet in feed — even has a spurious 2px line above its avatar!)
+  let virtualShift = 0; // simulates XDS virtualizer shifting all rects by +800px on first scroll!
+  const makeTweet = (id, topDoc, height, { hasDownLine = false, hasUpLine = false }) => {
+    const li = doc.createElement("li");
+    const art = doc.createElement("article");
+    const getTop = () => topDoc + virtualShift - winScrollY;
+    art.getBoundingClientRect = () => ({ left: 260, top: getTop(), right: 860, bottom: getTop() + height, width: 600, height });
+
+    const av = doc.createElement("div");
+    av.setAttribute("data-post-avatar", "true");
+    av.getBoundingClientRect = () => ({ left: 272, top: getTop() + 12, right: 312, bottom: getTop() + 52, width: 40, height: 40 });
+    art.appendChild(av);
+
+    if (hasDownLine) {
+      const line = doc.createElement("div");
+      line.style.backgroundColor = "rgb(51, 54, 57)";
+      line.getBoundingClientRect = () => ({ left: 291, top: getTop() + 54, right: 293, bottom: getTop() + height, width: 2, height: height - 54 });
+      art.appendChild(line);
+    }
+    if (hasUpLine) {
+      const line = doc.createElement("div");
+      line.style.backgroundColor = "rgb(51, 54, 57)";
+      line.getBoundingClientRect = () => ({ left: 291, top: getTop(), right: 293, bottom: getTop() + 12, width: 2, height: 12 });
+      art.appendChild(line);
+    }
+
+    const bar = doc.createElement("div");
+    bar.setAttribute("role", "group");
+    bar.getBoundingClientRect = () => ({ left: 260, top: getTop() + height - 32, right: 860, bottom: getTop() + height - 4, width: 600, height: 28 });
+    const rep = doc.createElement("div");
+    rep.setAttribute("data-engagement-action", "reply");
+    bar.appendChild(rep);
+    art.appendChild(bar);
+
+    const a = doc.createElement("a");
+    a.setAttribute("href", `/author/status/${id}`);
+    art.appendChild(a);
+    li.appendChild(art);
+    ul.appendChild(li);
+    return { art, bar };
+  };
+
+  let winScrollY = 1800; // User is scrolled down looking at T1+T2 (T1=2000..2550, T2=2550..3100 => 1100px tall > 900px viewport)
+  const t1 = makeTweet("1001", 2000, 550, { hasDownLine: true });
+  const t2 = makeTweet("1002", 2550, 550, { hasUpLine: true, hasDownLine: false });
+  const t3 = makeTweet("1003", 3100, 500, { hasUpLine: true, hasDownLine: false }); // unrelated tweet with spurious up-line!
+
+  const drawCalls = [];
+  let capturedH = 0;
+  const origCreate = doc.createElement.bind(doc);
+  doc.createElement = (tag) => {
+    const el = origCreate(tag);
+    if (tag === "canvas") {
+      el.getContext = () => ({
+        fillRect() {},
+        drawImage(_img, sx, sy, sw, sh, dx, dy, dw, dh) {
+          drawCalls.push({ sx, sy, sw, sh, dx, dy, dw, dh, t1LiveTop: t1.art.getBoundingClientRect().top, winScrollY });
+        },
+      });
+      el.toBlob = (cb) => {
+        capturedH = el.height;
+        cb({ size: 8192 });
+      };
+      el.toDataURL = () => "data:image/png;base64,AA==";
+    }
+    return el;
+  };
+
+  const chromeMock = {
+    i18n: { getUILanguage: () => "en" },
+    runtime: {
+      id: "ext-thread-drift",
+      lastError: null,
+      sendMessage: (p, cb) => {
+        if (p.type === "CAPTURE_VISIBLE_TAB") {
+          cb({ ok: true, dataUrl: "data:image/png;base64,AA==" });
+          return;
+        }
+        cb({ ok: true });
+      },
+    },
+  };
+
+  const inst = loadContentSandbox(doc, chromeMock);
+  inst.sandbox.Image = class FakeImage {
+    set src(_v) {
+      this.naturalWidth = 1280;
+      this.naturalHeight = 900;
+      setImmediate(() => this.onload && this.onload());
+    }
+  };
+  inst.sandbox.ClipboardItem = class FakeClipboardItem {
+    constructor(map) { this.map = map; }
+  };
+  inst.windowObj.innerWidth = 1280;
+  inst.windowObj.innerHeight = 900;
+  inst.windowObj.devicePixelRatio = 1;
+  Object.defineProperty(inst.windowObj, "scrollY", { get: () => winScrollY, set: (v) => { winScrollY = v; } });
+  let scrollCalls = 0;
+  inst.windowObj.scrollTo = ({ top }) => {
+    scrollCalls++;
+    winScrollY = top;
+    // Simulate XDS virtualizer shifting feed items by +800px on first scroll!
+    if (scrollCalls === 1) virtualShift = 800;
+  };
+  inst.windowObj.getComputedStyle = (el) => ({
+    position: el.style?.position || "static",
+    backgroundColor: el.style?.backgroundColor || "transparent",
+    borderLeftWidth: "0",
+    borderRightWidth: "0",
+  });
+
+  // Click shot on T1 -> opens thread menu with STRICTLY 2 tweets (NOT 3!)
+  await t1.bar.querySelector(".xmvdl-shot-btn").dispatch("click");
+  const menu = doc.querySelector(".xmvdl-menu");
+  assert.ok(menu, "thread screenshot menu must open for 2-tweet thread");
+  const menuTitle = menu.querySelector(".xmvdl-menu-title")?.textContent || "";
+  assert.ok(menuTitle.includes("2"), `thread menu must detect strictly 2 tweets (got: ${menuTitle})`);
+  assert.ok(!menuTitle.includes("3"), "unrelated T3 below must NEVER be merged into thread");
+
+  // Click "Full thread (2)" -> must recover from +800px virtualizer drift and crop LIVE T1 position (~10px)
+  const fullBtn = menu.querySelector(".xmvdl-menu-primary");
+  assert.ok(fullBtn);
+  fullBtn.dispatch("click");
+  await new Promise((r) => setTimeout(r, 80));
+
+  assert.ok(drawCalls.length >= 2, "1100px thread in 900px viewport should stitch 2 slices");
+  assert.ok(
+    Math.abs(drawCalls[0].t1LiveTop - 10) <= 25,
+    `drift correction must scroll to LIVE T1 top (~10px), got ${drawCalls[0].t1LiveTop}`
+  );
+  // Total height = 1100px (T1+T2 only) + 28px padding = 1128px (NOT 1628px with T3!)
+  assert.equal(capturedH, 1128, `captured height must match T1+T2 only (1128), got ${capturedH}`);
+  assert.ok(t3.art, "T3 exists as unrelated neighbor");
+
+  inst.cleanup();
+});

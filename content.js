@@ -919,8 +919,13 @@
     return avatars[0] || null;
   }
 
-  function getTimelineCell(article) {
-    return article?.closest?.('[data-testid="cellInnerDiv"]') || article?.closest?.("li") || null;
+  function getSingleTweetScope(article) {
+    if (!article) return null;
+    const cell = article.closest?.('[data-testid="cellInnerDiv"]');
+    if (cell && findTweetArticles(cell).length === 1) return cell;
+    const li = article.closest?.("li");
+    if (li && findTweetArticles(li).length === 1) return li;
+    return article;
   }
 
   function getThreadConnectors(article) {
@@ -928,57 +933,90 @@
     if (!avatar) return { hasUp: false, hasDown: false };
     const avRect = avatar.getBoundingClientRect();
     if (avRect.width < 10 || avRect.height < 10) return { hasUp: false, hasDown: false };
+    const artRect = article.getBoundingClientRect();
     const avCenterX = (avRect.left + avRect.right) / 2;
-    const scope = getTimelineCell(article) || article;
+    const scope = getSingleTweetScope(article) || article;
 
     let hasUp = false;
     let hasDown = false;
     for (const el of scope.querySelectorAll("div, span")) {
       if (avatar.contains(el) || el.contains(avatar) || isInsideQuote(el, article)) continue;
       const r = el.getBoundingClientRect();
-      if (r.width < 1 || r.width > 5 || r.height < 8) continue;
-      if (Math.abs((r.left + r.right) / 2 - avCenterX) > 10) continue;
+      if (r.width < 1 || r.width > 4 || r.height < 10) continue;
+      if (Math.abs((r.left + r.right) / 2 - avCenterX) > 7) continue;
       const st = window.getComputedStyle(el);
       const visibleLine =
         isOpaqueColor(st.backgroundColor) ||
         (parseFloat(st.borderLeftWidth) >= 1 && isOpaqueColor(st.borderLeftColor)) ||
         (parseFloat(st.borderRightWidth) >= 1 && isOpaqueColor(st.borderRightColor));
       if (!visibleLine) continue;
-      if (r.top >= avRect.bottom - 8) hasDown = true;
-      if (r.bottom <= avRect.top + 8) hasUp = true;
+      // Downward thread connector starts directly below the avatar and extends toward the bottom of the tweet
+      if (r.top >= avRect.bottom - 6 && r.top <= avRect.bottom + 24 && r.bottom >= artRect.bottom - 50) {
+        hasDown = true;
+      }
+      // Upward thread connector ends directly above the avatar and starts near the top of the tweet
+      if (r.bottom <= avRect.top + 6 && r.bottom >= avRect.top - 24 && r.top <= artRect.top + 40) {
+        hasUp = true;
+      }
       if (hasUp && hasDown) break;
     }
     return { hasUp, hasDown };
   }
 
-  function getTimelineCellArticle(cell) {
-    if (!cell) return null;
-    const isCell = cell.getAttribute?.("data-testid") === "cellInnerDiv" || cell.tagName === "LI";
-    if (!isCell) return null;
-    return findTweetArticles(cell)[0] || null;
+  function getTimelineScope(article) {
+    return (
+      article?.closest?.('div[id^="urt:"]') ||
+      article?.closest?.("ul") ||
+      article?.closest?.('[data-testid="primaryColumn"]') ||
+      article?.closest?.("main") ||
+      document
+    );
+  }
+
+  function areVerticallyAdjacentTweets(upperArt, lowerArt) {
+    const ur = upperArt.getBoundingClientRect();
+    const lr = lowerArt.getBoundingClientRect();
+    if (ur.height < 10 || lr.height < 10) return false;
+    // Must be in the same vertical column and touch closely (no unrelated spacer/ad between them)
+    if (Math.abs(ur.left - lr.left) > 40) return false;
+    const gap = lr.top - ur.bottom;
+    return gap >= -16 && gap <= 56;
   }
 
   function walkThreadDir(article, dir, limit = 40, seen = null) {
     const out = [];
-    let curCell = getTimelineCell(article);
-    if (!curCell) return out;
-    let curConn = getThreadConnectors(article);
-    while (curCell && out.length < limit) {
-      const adjCell = dir < 0 ? curCell.previousElementSibling : curCell.nextElementSibling;
-      const adjArt = getTimelineCellArticle(adjCell);
+    if (!article) return out;
+    const list = findTweetArticles(getTimelineScope(article));
+    let idx = list.indexOf(article);
+    if (idx < 0) return out;
+    let curArt = article;
+    let curConn = getThreadConnectors(curArt);
+
+    while (out.length < limit) {
+      const nextIdx = idx + (dir < 0 ? -1 : 1);
+      if (nextIdx < 0 || nextIdx >= list.length) break;
+      const adjArt = list[nextIdx];
       if (!adjArt || (seen && seen.includes(adjArt))) break;
+
+      const upper = dir < 0 ? adjArt : curArt;
+      const lower = dir < 0 ? curArt : adjArt;
+      if (!areVerticallyAdjacentTweets(upper, lower)) break;
+
       const adjConn = getThreadConnectors(adjArt);
-      const linked = dir < 0 ? curConn.hasUp || adjConn.hasDown : curConn.hasDown || adjConn.hasUp;
-      if (!linked) break;
+      // Strict thread invariant: the UPPER tweet must draw a downward connector below its avatar
+      const upperConn = dir < 0 ? adjConn : curConn;
+      if (!upperConn.hasDown) break;
+
       out.push(adjArt);
-      curCell = adjCell;
+      idx = nextIdx;
+      curArt = adjArt;
       curConn = adjConn;
     }
     return out;
   }
 
   function getConnectedThreadArticles(article) {
-    if (!getTimelineCell(article)) return article ? [article] : [];
+    if (!article) return [];
     return [...walkThreadDir(article, -1).reverse(), article, ...walkThreadDir(article, 1)];
   }
 
@@ -1154,12 +1192,19 @@
       let docRight = -Infinity;
       let docTop = Infinity;
       let docBottom = -Infinity;
+      const targetMeta = [];
       for (const t of targets) {
         const r = t.getBoundingClientRect();
+        const tTop = r.top + window.scrollY;
+        const tBottom = getTargetBottomDocY(t, hasExplicitArticleDom);
         docLeft = Math.min(docLeft, r.left);
         docRight = Math.max(docRight, r.right);
-        docTop = Math.min(docTop, r.top + window.scrollY);
-        docBottom = Math.max(docBottom, getTargetBottomDocY(t, hasExplicitArticleDom));
+        docTop = Math.min(docTop, tTop);
+        docBottom = Math.max(docBottom, tBottom);
+        targetMeta.push({ el: t, offsetTop: 0, height: Math.max(1, tBottom - tTop) });
+      }
+      for (const m of targetMeta) {
+        m.offsetTop = Math.max(0, m.el.getBoundingClientRect().top + window.scrollY - docTop);
       }
 
       const totalCssW = Math.max(1, Math.ceil(docRight - docLeft));
@@ -1190,41 +1235,95 @@
         totalCssH = clampedH;
       };
 
+      const findLiveAnchor = () => {
+        for (let i = 0; i < targetMeta.length; i++) {
+          const m = targetMeta[i];
+          if (m.el?.isConnected) {
+            const r = m.el.getBoundingClientRect();
+            if (r.width > 0 && r.height > 0) return { meta: m, rect: r };
+          }
+        }
+        return null;
+      };
+
+      const getLiveRegionBounds = () => {
+        const anchor = findLiveAnchor();
+        if (anchor) {
+          return {
+            topInVp: anchor.rect.top - anchor.meta.offsetTop,
+            leftInVp: anchor.rect.left,
+            live: true,
+          };
+        }
+        return {
+          topInVp: docTop - window.scrollY,
+          leftInVp: docLeft,
+          live: false,
+        };
+      };
+
       const vh = window.innerHeight;
       let capturedCssY = 0;
       let sliceIndex = 0;
       let lastCapturedEnd = -1;
 
-      while (capturedCssY < totalCssH) {
-        window.scrollTo({ left: origScrollX, top: Math.max(0, Math.floor(docTop + capturedCssY - 10)), behavior: "instant" });
-        await waitFrames(sliceIndex === 0 ? 100 : 580);
+      // Fast path: if the entire tweet/thread already fits inside the viewport, NEVER scroll (avoids XDS virtualizer jumps)
+      const initialLive = getLiveRegionBounds();
+      const fitsInPlace =
+        initialLive.live &&
+        initialLive.topInVp >= 0 &&
+        initialLive.topInVp + totalCssH <= vh;
 
-        if (isThreadMode) {
+      while (capturedCssY < totalCssH) {
+        if (!fitsInPlace) {
+          const pre = getLiveRegionBounds();
+          const liveDocTop = pre.topInVp + window.scrollY;
+          const desiredScrollY = Math.max(0, Math.floor(liveDocTop + capturedCssY - 10));
+          window.scrollTo({ left: origScrollX, top: desiredScrollY, behavior: "instant" });
+          await waitFrames(sliceIndex === 0 ? 100 : 580);
+
+          // Correct for XDS virtualizer height re-measurements that shift live element Y after scrolling
+          const after = getLiveRegionBounds();
+          if (after.live) {
+            const actualStartInVp = after.topInVp + capturedCssY;
+            const targetStartInVp = 10;
+            const drift = actualStartInVp - targetStartInVp;
+            if (Math.abs(drift) > 20 && window.scrollY + drift >= 0) {
+              window.scrollTo({ left: origScrollX, top: Math.max(0, Math.floor(window.scrollY + drift)), behavior: "instant" });
+              await waitFrames(80);
+            }
+          }
+        } else {
+          await waitFrames(40);
+        }
+
+        if (isThreadMode && !fitsInPlace) {
           const lastArt = targets[targets.length - 1];
           if (lastArt?.isConnected) {
+            const liveBaseDocTop = getLiveRegionBounds().topInVp + window.scrollY;
             for (const nextArt of walkThreadDir(lastArt, 1, 40 - targets.length, targets)) {
               targets.push(nextArt);
+              const nr = nextArt.getBoundingClientRect();
+              const nTop = nr.top + window.scrollY;
               const newBottom = getTargetBottomDocY(nextArt, false);
-              if (newBottom > docBottom) {
+              targetMeta.push({
+                el: nextArt,
+                offsetTop: Math.max(0, nTop - liveBaseDocTop),
+                height: Math.max(1, newBottom - nTop),
+              });
+              const nextTotalH = Math.ceil(newBottom - liveBaseDocTop);
+              if (nextTotalH > totalCssH) {
                 docBottom = newBottom;
-                growCanvasIfNeeded(Math.ceil(docBottom - docTop));
+                growCanvasIfNeeded(nextTotalH);
               }
             }
           }
         }
         hideChromeOverlays(targets);
 
-        let regionTopInViewport;
-        let regionLeftInViewport = docLeft;
-        if (!isThreadMode && firstTarget.isConnected) {
-          const curRect = firstTarget.getBoundingClientRect();
-          regionTopInViewport = curRect.top;
-          regionLeftInViewport = curRect.left;
-        } else {
-          regionTopInViewport = docTop - window.scrollY;
-          const liveTarget = targets.find((t) => t.isConnected);
-          if (liveTarget) regionLeftInViewport = liveTarget.getBoundingClientRect().left;
-        }
+        const curBounds = getLiveRegionBounds();
+        const regionTopInViewport = curBounds.topInVp;
+        const regionLeftInViewport = curBounds.leftInVp;
 
         const startInEl = Math.max(capturedCssY, Math.max(0, -regionTopInViewport));
         const viewportY = regionTopInViewport + startInEl;
@@ -1353,11 +1452,12 @@
         const retry = tryRunRetry(shotBtn);
         if (retry) return retry;
       }
-      if (!isArticle && isTopLevelTweetArticle(captureTarget)) {
-        const thread = getConnectedThreadArticles(captureTarget);
-        if (thread.length > 1) return openScreenshotMenu(shotBtn, captureTarget, thread);
+      const liveTarget = !isArticle ? getClosestTweetArticle(shotBtn) || captureTarget : captureTarget;
+      if (!isArticle && isTopLevelTweetArticle(liveTarget)) {
+        const thread = getConnectedThreadArticles(liveTarget);
+        if (thread.length > 1) return openScreenshotMenu(shotBtn, liveTarget, thread);
       }
-      await captureScreenshotTargets([captureTarget], forceSave || e.shiftKey, false, shotBtn);
+      await captureScreenshotTargets([liveTarget], forceSave || e.shiftKey, false, shotBtn);
     };
 
     shotBtn.addEventListener("pointerdown", () => flashPress(shotBtn));
