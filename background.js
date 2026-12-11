@@ -92,6 +92,50 @@ function parseFxTweet(tweetObj) {
   return { tweetId, screenName, videos };
 }
 
+const sizeCache = new Map();
+
+async function probeContentLength(url, timeoutMs = 1500) {
+  if (typeof url !== "string" || !/^https?:\/\//i.test(url)) return 0;
+  if (sizeCache.has(url)) return sizeCache.get(url);
+  if (typeof fetch !== "function") return 0;
+  const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+  const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
+  try {
+    const res = await fetch(url, {
+      method: "HEAD",
+      signal: ctrl?.signal,
+    });
+    if (!res?.ok) return 0;
+    const raw = res.headers?.get?.("content-length");
+    const bytes = raw ? parseInt(raw, 10) : 0;
+    if (Number.isFinite(bytes) && bytes > 0) {
+      if (sizeCache.size >= 500) sizeCache.delete(sizeCache.keys().next().value);
+      sizeCache.set(url, bytes);
+      return bytes;
+    }
+  } catch {
+    // ignore timeout or network failure
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+  return 0;
+}
+
+function queryDownloadBytes(downloadId) {
+  return new Promise((resolve) => {
+    if (!downloadId || typeof chrome?.downloads?.search !== "function") return resolve(0);
+    try {
+      chrome.downloads.search({ id: downloadId }, (items) => {
+        const it = Array.isArray(items) ? items[0] : null;
+        const n = Number(it?.totalBytes || it?.fileSize || 0);
+        resolve(Number.isFinite(n) && n > 0 ? n : 0);
+      });
+    } catch {
+      resolve(0);
+    }
+  });
+}
+
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg || typeof msg !== "object") return false;
 
@@ -107,8 +151,23 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
 
+  if (msg.type === "PROBE_VIDEO_SIZES") {
+    const urls = Array.isArray(msg.urls) ? msg.urls.filter((u) => typeof u === "string" && /^https?:\/\//i.test(u)).slice(0, 12) : [];
+    Promise.all(urls.map(async (u) => [u, await probeContentLength(u, 2000)]))
+      .then((entries) => {
+        const sizes = Object.create(null);
+        for (const [u, b] of entries) {
+          if (b > 0) sizes[u] = b;
+        }
+        sendResponse({ ok: true, sizes });
+      })
+      .catch(() => sendResponse({ ok: false, sizes: {} }));
+    return true;
+  }
+
   if (msg.type === "DOWNLOAD_VIDEO") {
     const safeName = String(msg.filename || "x_video.mp4").replace(/[<>:"/\\|?*]+/g, "_");
+    const sizePromise = probeContentLength(msg.url, 1500);
     chrome.downloads.download(
       {
         url: msg.url,
@@ -116,11 +175,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         conflictAction: "uniquify",
         saveAs: false,
       },
-      (downloadId) => {
+      async (downloadId) => {
         if (chrome.runtime.lastError) {
           sendResponse({ ok: false, error: chrome.runtime.lastError.message });
         } else {
-          sendResponse({ ok: true, downloadId });
+          let bytes = await sizePromise;
+          if (!bytes) bytes = await queryDownloadBytes(downloadId);
+          sendResponse({ ok: true, downloadId, bytes });
         }
       }
     );

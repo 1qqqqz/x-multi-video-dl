@@ -1053,7 +1053,7 @@ test("UX polish: instant press feedback, inline busy/size/checkmark states, and 
   assert.equal(overlay.classList.contains("xmvdl-active"), true, "overlay stays visible while active");
   await new Promise((r) => setImmediate(r));
   assert.equal(downloadCalls, 1);
-  assert.equal(dlBtn.dataset.xmvdlLabel, "1.9MB", "inline estimated size label should render");
+  assert.equal(dlBtn.dataset.xmvdlLabel, "720p", "busy state must show honest quality label instead of inflated bitrate*duration guess");
 
   // Simulate download error -> 1-click Retry state
   pendingDownloadCb({ ok: false, error: "Network fail" });
@@ -1062,16 +1062,17 @@ test("UX polish: instant press feedback, inline busy/size/checkmark states, and 
   assert.equal(dlBtn.classList.contains("xmvdl-state-err"), true);
   assert.ok(dlBtn.innerHTML.includes("Retry"));
 
-  // 1-click retry succeeds -> crisp checkmark done state
+  // 1-click retry succeeds -> crisp checkmark done state with REAL Content-Length bytes (2.8MB)
   shouldFailNext = false;
   pendingDownloadCb = null;
   const p2 = dlBtn.dispatch("click");
   await new Promise((r) => setImmediate(r));
   assert.equal(downloadCalls, 2, "1-click retry must re-dispatch DOWNLOAD_VIDEO");
-  pendingDownloadCb({ ok: !shouldFailNext, downloadId: 99 });
+  pendingDownloadCb({ ok: !shouldFailNext, downloadId: 99, bytes: 2936013 });
   await p2;
   assert.equal(dlBtn.dataset.xmvdlState, "done", "successful retry must transition to checkmark done state");
   assert.equal(dlBtn.classList.contains("xmvdl-state-done"), true);
+  assert.equal(dlBtn.dataset.xmvdlLabel, "2.8MB", "done state must show real Content-Length MB");
 
   // Screenshot button error enters 1-click Retry state cleanly
   const shotBtn = article.querySelector(".xmvdl-shot-btn");

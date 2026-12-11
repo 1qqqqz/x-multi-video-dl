@@ -153,6 +153,8 @@
   const CHECK_SVG = `<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>`;
   const RETRY_SVG = `<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><polyline points="1 4 1 10 7 10"/><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"/></svg>`;
 
+  const realSizeCache = new Map();
+
   function formatBytes(bytes) {
     const n = Number(bytes);
     if (!Number.isFinite(n) || n <= 0) return "";
@@ -161,11 +163,9 @@
     return `${(n / 1048576).toFixed(1)}MB`;
   }
 
-  function estimateVideoLabel(video, variant) {
-    if (variant?.bitrate > 0 && video?.durationMs > 0) {
-      return formatBytes((variant.bitrate / 8) * (video.durationMs / 1000));
-    }
-    return variant?.shortLabel || "";
+  function knownVideoSizeLabel(variant) {
+    const known = variant?.url ? realSizeCache.get(variant.url) : 0;
+    return known > 0 ? formatBytes(known) : variant?.shortLabel || "";
   }
 
   function flashPress(btn) {
@@ -599,8 +599,14 @@
 
   function triggerDownload(url, filename) {
     return sendRuntimeMessage({ type: "DOWNLOAD_VIDEO", url, filename })
-      .then((res) => ({ ok: Boolean(res?.ok), error: res?.error || "" }))
-      .catch((err) => ({ ok: false, error: err?.message || "" }));
+      .then((res) => {
+        const bytes = Number(res?.bytes || 0);
+        if (bytes > 0 && typeof url === "string" && /^https?:\/\//i.test(url)) {
+          realSizeCache.set(url, bytes);
+        }
+        return { ok: Boolean(res?.ok), error: res?.error || "", bytes };
+      })
+      .catch((err) => ({ ok: false, error: err?.message || "", bytes: 0 }));
   }
 
   async function downloadSingleVideo(resolved, variantIndex = 0, feedbackBtn = null, retryFn = null) {
@@ -617,12 +623,13 @@
     }
     const variant = resolved.video.variants[variantIndex] || resolved.video.variants[0];
     const filename = buildFilename(resolved.tweet, resolved.video, resolved.indexInTweet, variant);
-    const estLabel = estimateVideoLabel(resolved.video, variant);
-    if (feedbackBtn) setBtnState(feedbackBtn, "busy", { label: estLabel || "…" });
+    const busyLabel = knownVideoSizeLabel(variant);
+    if (feedbackBtn) setBtnState(feedbackBtn, "busy", { label: busyLabel || "…" });
 
     const res = await triggerDownload(variant.url, filename);
     if (res.ok) {
-      if (feedbackBtn) setBtnState(feedbackBtn, "done", { label: estLabel });
+      const doneLabel = res.bytes > 0 ? formatBytes(res.bytes) : knownVideoSizeLabel(variant);
+      if (feedbackBtn) setBtnState(feedbackBtn, "done", { label: doneLabel });
       showToast(t.downloadingFile(filename));
       return true;
     }
@@ -720,14 +727,35 @@
     const title =
       total > 1 ? t.videoOf(resolved.indexInTweet + 1, total) : resolved.video.isGif ? t.downloadGif : t.chooseQuality;
     const menu = createMenu(title);
+    const rowsByUrl = new Map();
+    const uncachedUrls = [];
     resolved.video.variants.forEach((variant, vIdx) => {
-      menu.appendChild(
-        createMenuBtn(variant.label, vIdx === 0 ? "MAX" : "MP4", false, () =>
-          downloadSingleVideo(resolved, vIdx, feedbackBtn)
-        )
+      const known = realSizeCache.get(variant.url);
+      const labelText = known > 0 ? `${variant.label} · ${formatBytes(known)}` : variant.label;
+      const itemBtn = createMenuBtn(labelText, vIdx === 0 ? "MAX" : "MP4", false, () =>
+        downloadSingleVideo(resolved, vIdx, feedbackBtn)
       );
+      rowsByUrl.set(variant.url, { btn: itemBtn, baseLabel: variant.label });
+      if (!known && variant.url) uncachedUrls.push(variant.url);
+      menu.appendChild(itemBtn);
     });
     positionMenu(menu, anchorEl);
+
+    if (uncachedUrls.length > 0 && isContextAlive()) {
+      sendRuntimeMessage({ type: "PROBE_VIDEO_SIZES", urls: uncachedUrls })
+        .then((res) => {
+          if (!res?.ok || !res.sizes || activeMenu !== menu) return;
+          for (const [u, b] of Object.entries(res.sizes)) {
+            const bytes = Number(b);
+            if (!Number.isFinite(bytes) || bytes <= 0) continue;
+            realSizeCache.set(u, bytes);
+            const row = rowsByUrl.get(u);
+            const labelSpan = row?.btn?.firstElementChild;
+            if (labelSpan) labelSpan.textContent = `${row.baseLabel} · ${formatBytes(bytes)}`;
+          }
+        })
+        .catch(() => {});
+    }
   }
 
   function openMultiTweetMenu(anchorEl, tweet) {
