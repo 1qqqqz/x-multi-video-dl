@@ -11,7 +11,7 @@ Chromium Manifest V3 расширение для X (`x.com`): скачивает
 </p>
 
 <p align="center">
-  <a href="https://github.com/1qqqqz/x-multi-video-dl/releases/tag/v1.3.0">Смотреть full 1080p 60fps MP4 и скачать ZIP-архив релиза</a>
+  <a href="https://github.com/1qqqqz/x-multi-video-dl/releases/latest">Смотреть full 1080p 60fps MP4 и скачать свежий ZIP-архив релиза</a>
 </p>
 
 ---

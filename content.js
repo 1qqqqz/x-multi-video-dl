@@ -1,24 +1,57 @@
 (() => {
   const CHANNEL = "X_MULTI_VIDEO_DL_V1";
-  const tweetCache = new Map(); // tweetId -> { tweetId, screenName, videos: [...] }
-  const thumbCache = new Map(); // thumbKey -> { video, indexInTweet, tweet }
-  const pendingFallback = new Map(); // tweetId -> Promise
+  const INSTANCE_ID = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+  const UI_SELECTOR = ".xmvdl-overlay, .xmvdl-action-btn, .xmvdl-shot-btn, .xmvdl-menu";
+  const ACTION_BAR_SEL = [
+    '[data-testid="reply"]',
+    '[data-testid="like"]',
+    '[data-testid="unlike"]',
+    '[data-testid="retweet"]',
+    '[data-testid="unretweet"]',
+    '[data-testid="bookmark"]',
+    '[data-testid="removeBookmark"]',
+    '[data-engagement-action="reply"]',
+    '[data-engagement-action="like"]',
+    '[data-engagement-action="retweet"]',
+    '[data-engagement-action="bookmark"]',
+    '[data-engagement-action="share"]',
+  ].join(", ");
+
+  const tweetCache = new Map();
+  const thumbCache = new Map();
+  const pendingFallback = new Map();
+  const activeTimers = new Set();
 
   let activeMenu = null;
+  let observer = null;
+  let scanTimer = null;
+  let tornDown = false;
 
-  // Auto-detect UI language: follows X page language first, then browser UI locale (RU vs EN)
+  if (document.documentElement) document.documentElement.dataset.xmvdlInstance = INSTANCE_ID;
+
+  function trackTimer(fn, ms) {
+    const id = setTimeout(() => {
+      activeTimers.delete(id);
+      if (!tornDown) fn();
+    }, ms);
+    activeTimers.add(id);
+    return id;
+  }
+
+  function clearTrackedTimer(id) {
+    if (!id) return;
+    clearTimeout(id);
+    activeTimers.delete(id);
+  }
+
   function getLang() {
     const pageLang = (document.documentElement?.lang || "").toLowerCase();
-    if (pageLang) {
-      if (pageLang.startsWith("ru")) return "ru";
-      return "en";
-    }
-    const uiLang = (
-      (typeof chrome !== "undefined" && chrome.i18n?.getUILanguage?.()) ||
-      navigator.language ||
-      "en"
-    ).toLowerCase();
-    return uiLang.startsWith("ru") ? "ru" : "en";
+    if (pageLang) return pageLang.startsWith("ru") ? "ru" : "en";
+    let chromeUiLang = "";
+    try {
+      chromeUiLang = (typeof chrome !== "undefined" && chrome?.i18n?.getUILanguage?.()) || "";
+    } catch {}
+    return (chromeUiLang || navigator.language || "en").toLowerCase().startsWith("ru") ? "ru" : "en";
   }
 
   const I18N = {
@@ -59,6 +92,9 @@
       actionDlMulti: (n) => `Download videos from post (${n})`,
       actionDlSingle: "Download video",
       videoNotInCache: "Video not found in tweet data — try the button on the player itself",
+      contextInvalidated: "Extension was reloaded — refresh the tab (F5) and try again",
+      retryLabel: "Retry",
+      retryTitle: (err) => `${err} — click to retry`,
     },
     ru: {
       videoNotLoaded: "Видео ещё не подгрузилось — попробуй ещё раз через секунду",
@@ -76,10 +112,10 @@
       playerQualityTitle: "Выбрать качество",
       streamNotFound: "Не удалось найти поток видео для этого поста",
       pluralTweets: (n) => {
-        const mod10 = n % 10;
-        const mod100 = n % 100;
-        if (mod10 === 1 && mod100 !== 11) return `${n} твит`;
-        if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) return `${n} твита`;
+        const m10 = n % 10;
+        const m100 = n % 100;
+        if (m10 === 1 && m100 !== 11) return `${n} твит`;
+        if (m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14)) return `${n} твита`;
         return `${n} твитов`;
       },
       shotThreadTitle: (n) => `Скриншот · тред (${I18N.ru.pluralTweets(n)})`,
@@ -103,24 +139,108 @@
       actionDlMulti: (n) => `Скачать видео из поста (${n} шт.)`,
       actionDlSingle: "Скачать видео",
       videoNotInCache: "Видео не найдено в данных твита — попробуй кнопку на самом плеере",
+      contextInvalidated: "Расширение было перезагружено — обнови вкладку (F5) и попробуй снова",
+      retryLabel: "Повтор",
+      retryTitle: (err) => `${err} — нажми для повтора`,
     },
   };
 
-  function tr() {
-    return I18N[getLang()];
-  }
+  const tr = () => I18N[getLang()];
 
   const DOWNLOAD_SVG = `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>`;
   const CAMERA_SVG = `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>`;
+  const SPINNER_SVG = `<svg class="xmvdl-spin" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><circle cx="12" cy="12" r="9" opacity="0.25"/><path d="M21 12a9 9 0 0 0-9-9"/></svg>`;
+  const CHECK_SVG = `<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>`;
+  const RETRY_SVG = `<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><polyline points="1 4 1 10 7 10"/><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"/></svg>`;
+
+  function formatBytes(bytes) {
+    const n = Number(bytes);
+    if (!Number.isFinite(n) || n <= 0) return "";
+    if (n < 1024) return `${n}B`;
+    if (n < 1048576) return `${Math.round(n / 1024)}KB`;
+    return `${(n / 1048576).toFixed(1)}MB`;
+  }
+
+  function estimateVideoLabel(video, variant) {
+    if (variant?.bitrate > 0 && video?.durationMs > 0) {
+      return formatBytes((variant.bitrate / 8) * (video.durationMs / 1000));
+    }
+    return variant?.shortLabel || "";
+  }
+
+  function flashPress(btn) {
+    if (!btn) return;
+    btn.classList.add("xmvdl-pressed");
+    clearTrackedTimer(btn._pressTimer);
+    btn._pressTimer = trackTimer(() => btn.classList.remove("xmvdl-pressed"), 90);
+  }
+
+  function setBtnState(btn, state, opts = {}) {
+    if (!btn || tornDown) return;
+    clearTrackedTimer(btn._resetTimer);
+    btn._resetTimer = null;
+    btn._xmvdlState = state;
+    btn.dataset.xmvdlState = state;
+    btn.dataset.xmvdlLabel = opts.label || "";
+    btn.classList.remove("xmvdl-busy", "xmvdl-state-busy", "xmvdl-state-done", "xmvdl-state-err");
+    btn._retryFn = state === "err" ? opts.retryFn || null : null;
+
+    const overlay = btn.closest?.(".xmvdl-overlay");
+    if (overlay) {
+      if (state === "idle") overlay.classList.remove("xmvdl-active");
+      else overlay.classList.add("xmvdl-active");
+    }
+
+    if (state === "idle") {
+      btn.title = btn._idleTitle || "";
+      btn.innerHTML = typeof btn._idleHtml === "function" ? btn._idleHtml() : btn._idleHtml || "";
+      return;
+    }
+
+    const lbl = opts.label ? `<span class="xmvdl-btn-lbl">${opts.label}</span>` : "";
+    if (state === "busy") {
+      btn.classList.add("xmvdl-busy", "xmvdl-state-busy");
+      btn.innerHTML = `${SPINNER_SVG}${lbl}`;
+    } else if (state === "done") {
+      btn.classList.add("xmvdl-state-done");
+      btn.innerHTML = `${CHECK_SVG}${lbl}`;
+      btn._resetTimer = trackTimer(() => setBtnState(btn, "idle"), opts.resetMs || 2200);
+    } else if (state === "err") {
+      btn.classList.add("xmvdl-state-err");
+      btn.title = opts.title || tr().retryTitle(opts.error || tr().downloadFailed);
+      btn.innerHTML = `${RETRY_SVG}<span class="xmvdl-btn-lbl">${opts.label || tr().retryLabel}</span>`;
+      btn._resetTimer = trackTimer(() => setBtnState(btn, "idle"), opts.resetMs || 8000);
+    }
+  }
+
+  function initBtn(btn, idleTitle, idleHtml) {
+    btn.type = "button";
+    btn._idleTitle = idleTitle;
+    btn._idleHtml = idleHtml;
+    btn._xmvdlState = "idle";
+    btn.title = idleTitle;
+    btn.innerHTML = typeof idleHtml === "function" ? idleHtml() : idleHtml;
+    return btn;
+  }
+
+  function tryRunRetry(btn) {
+    if (btn?._xmvdlState === "err" && typeof btn._retryFn === "function") {
+      const fn = btn._retryFn;
+      btn._retryFn = null;
+      return Promise.resolve(fn());
+    }
+    return null;
+  }
 
   function normalizeThumbKey(rawUrl) {
     if (!rawUrl || typeof rawUrl !== "string") return "";
+    const trimmed = rawUrl.trim();
+    if (!trimmed) return "";
     try {
-      const u = new URL(rawUrl);
-      const cleanPath = u.pathname.replace(/\.(jpg|jpeg|png|webp)$/i, "");
-      return `${u.hostname}${cleanPath}`.toLowerCase();
+      const u = new URL(trimmed);
+      return `${u.hostname}${u.pathname.replace(/\.(jpg|jpeg|png|webp)$/i, "")}`.toLowerCase();
     } catch {
-      return rawUrl.split("?")[0].replace(/\.(jpg|jpeg|png|webp)$/i, "").toLowerCase();
+      return trimmed.split(/[?#]/)[0].replace(/\.(jpg|jpeg|png|webp)$/i, "").toLowerCase();
     }
   }
 
@@ -131,49 +251,131 @@
       if (!entry || !Array.isArray(entry.videos) || entry.videos.length === 0) continue;
       tweetCache.set(String(tid), entry);
       entry.videos.forEach((v, idx) => {
-        if (v.thumbKey) {
-          thumbCache.set(v.thumbKey, { video: v, indexInTweet: idx, tweet: entry });
-        }
+        if (v.thumbKey) thumbCache.set(v.thumbKey, { video: v, indexInTweet: idx, tweet: entry });
       });
       changed = true;
     }
     if (changed) scheduleScan();
   }
 
-  window.addEventListener("message", (event) => {
-    if (event.source !== window) return;
-    if (event.data?.source !== CHANNEL) return;
-    ingestTweets(event.data.tweets);
-  });
-
-  function closeMenu() {
-    if (activeMenu) {
-      activeMenu.remove();
-      activeMenu = null;
+  function isContextAlive() {
+    if (tornDown) return false;
+    if (document.documentElement?.dataset?.xmvdlInstance !== INSTANCE_ID) return false;
+    try {
+      return Boolean(
+        typeof chrome !== "undefined" &&
+          chrome?.runtime?.id &&
+          typeof chrome.runtime.sendMessage === "function"
+      );
+    } catch {
+      return false;
     }
   }
 
-  document.addEventListener("click", (e) => {
-    if (activeMenu && !activeMenu.contains(e.target)) {
-      closeMenu();
-    }
-  }, true);
+  function removeStaleUi() {
+    document.querySelectorAll(`${UI_SELECTOR}, .xmvdl-toast`).forEach((el) => {
+      if (el.dataset.xmvdlInstance !== INSTANCE_ID) el.remove();
+    });
+  }
 
-  document.addEventListener("keydown", (e) => {
+  function teardown() {
+    if (tornDown) return;
+    tornDown = true;
+    if (scanTimer) {
+      clearTimeout(scanTimer);
+      scanTimer = null;
+    }
+    for (const id of activeTimers) clearTimeout(id);
+    activeTimers.clear();
+    if (observer) {
+      observer.disconnect();
+      observer = null;
+    }
+    window.removeEventListener("message", onWindowMessage);
+    document.removeEventListener("click", onDocClick, true);
+    document.removeEventListener("keydown", onDocKeydown);
+    closeMenu();
+    document.querySelectorAll(`${UI_SELECTOR}, .xmvdl-toast`).forEach((el) => {
+      if (el.dataset.xmvdlInstance === INSTANCE_ID) el.remove();
+    });
+  }
+
+  function sendRuntimeMessage(payload) {
+    return new Promise((resolve, reject) => {
+      if (!isContextAlive()) {
+        teardown();
+        reject(new Error(tr().contextInvalidated));
+        return;
+      }
+      try {
+        chrome.runtime.sendMessage(payload, (res) => {
+          let lastErr = null;
+          try {
+            lastErr = chrome?.runtime?.lastError || null;
+          } catch {
+            lastErr = { message: "Extension context invalidated" };
+          }
+          if (lastErr) {
+            const msg = String(lastErr.message || lastErr);
+            if (/context invalidated|receiving end does not exist/i.test(msg)) {
+              if (!isContextAlive()) teardown();
+              reject(new Error(tr().contextInvalidated));
+            } else {
+              reject(new Error(msg));
+            }
+            return;
+          }
+          resolve(res);
+        });
+      } catch (err) {
+        const msg = String(err?.message || err);
+        if (/context invalidated|sendMessage/i.test(msg) || !isContextAlive()) {
+          teardown();
+          reject(new Error(tr().contextInvalidated));
+        } else {
+          reject(err instanceof Error ? err : new Error(msg));
+        }
+      }
+    });
+  }
+
+  function onWindowMessage(event) {
+    if (!isContextAlive()) return teardown();
+    if (event.source !== window || event.data?.source !== CHANNEL) return;
+    ingestTweets(event.data.tweets);
+  }
+  window.addEventListener("message", onWindowMessage);
+
+  function closeMenu() {
+    if (!activeMenu) return;
+    activeMenu.remove();
+    activeMenu = null;
+  }
+
+  function onDocClick(e) {
+    if (!isContextAlive()) return teardown();
+    if (activeMenu && !activeMenu.contains(e.target)) closeMenu();
+  }
+  document.addEventListener("click", onDocClick, true);
+
+  function onDocKeydown(e) {
+    if (!isContextAlive()) return teardown();
     if (e.key === "Escape") closeMenu();
-  });
+  }
+  document.addEventListener("keydown", onDocKeydown);
 
   function showToast(text, isError = false) {
-    const existing = document.querySelector(".xmvdl-toast");
-    if (existing) existing.remove();
+    if (!document.body || tornDown) return;
+    document.querySelector(".xmvdl-toast")?.remove();
     const el = document.createElement("div");
     el.className = `xmvdl-toast${isError ? " xmvdl-toast-err" : ""}`;
+    el.dataset.xmvdlInstance = INSTANCE_ID;
     el.textContent = text;
     document.body.appendChild(el);
-    setTimeout(() => el.classList.add("xmvdl-toast-show"), 10);
-    setTimeout(() => {
+    trackTimer(() => el.classList.add("xmvdl-toast-show"), 10);
+    trackTimer(() => {
       el.classList.remove("xmvdl-toast-show");
-      setTimeout(() => el.remove(), 220);
+      trackTimer(() => el.remove(), 200);
     }, 2200);
   }
 
@@ -182,36 +384,159 @@
     return m ? m[1] : "";
   }
 
+  function isInsideQuote(el, outerArticle) {
+    if (!el) return false;
+    const frame = el.closest?.('[data-slot="embedded-tweet-frame"]');
+    if (frame && (!outerArticle || (frame !== outerArticle && outerArticle.contains(frame)))) return true;
+    if (outerArticle) {
+      const innerArt = el.closest?.("article");
+      if (innerArt && innerArt !== outerArticle && outerArticle.contains(innerArt)) return true;
+      const roleLink = el.closest?.('[role="link"]');
+      if (roleLink && roleLink !== outerArticle && outerArticle.contains(roleLink)) return true;
+      return false;
+    }
+    const roleLink = el.closest?.('[role="link"]');
+    if (!roleLink) return false;
+    const enclosingArt = el.closest?.("article");
+    return Boolean(enclosingArt && enclosingArt.contains(roleLink));
+  }
+
+  function getQuoteFrame(el, outerArticle) {
+    if (!el) return null;
+    const frame = el.closest?.('[data-slot="embedded-tweet-frame"]');
+    if (frame && (!outerArticle || (frame !== outerArticle && outerArticle.contains(frame)))) return frame;
+    if (outerArticle) {
+      const innerArt = el.closest?.("article");
+      if (innerArt && innerArt !== outerArticle && outerArticle.contains(innerArt)) return innerArt;
+      const roleLink = el.closest?.('[role="link"]');
+      if (roleLink && roleLink !== outerArticle && outerArticle.contains(roleLink)) return roleLink;
+    }
+    return null;
+  }
+
+  function isTopLevelTweetArticle(art) {
+    if (!art || art.tagName !== "ARTICLE") return false;
+    if (art.getAttribute?.("data-testid") === "tweet") return true;
+    if (art.closest?.('[data-slot="embedded-tweet-frame"]')) return false;
+    if (art.parentElement?.closest?.("article")) return false;
+    return Boolean(
+      art.querySelector(ACTION_BAR_SEL) ||
+        art.querySelector('[data-post-avatar="true"], a[href*="/status/"]') ||
+        art.closest?.('[data-href*="/status/"]')
+    );
+  }
+
+  function findTweetArticles(root = document) {
+    const out = [];
+    const seen = new Set();
+    const candidates = root.querySelectorAll('article[data-testid="tweet"], article');
+    for (const art of candidates) {
+      if (seen.has(art)) continue;
+      if (isTopLevelTweetArticle(art)) {
+        seen.add(art);
+        out.push(art);
+      }
+    }
+    return out;
+  }
+
+  function getClosestTweetArticle(el) {
+    let cur = el?.closest?.("article");
+    while (cur) {
+      if (isTopLevelTweetArticle(cur)) return cur;
+      cur = cur.parentElement?.closest?.("article") || null;
+    }
+    return null;
+  }
+
+  function findVideoPlayers(root = document) {
+    const out = [];
+    const seen = new Set();
+    const add = (el) => {
+      if (!el || seen.has(el)) return;
+      seen.add(el);
+      out.push(el);
+    };
+    root.querySelectorAll('[data-testid="videoComponent"]').forEach(add);
+    root.querySelectorAll("video").forEach((video) => {
+      if (video.closest?.('[data-testid="videoComponent"]')) return;
+      const host =
+        video.closest?.('[data-press-control][role="group"]') ||
+        video.closest?.('[role="group"][aria-label]') ||
+        video.parentElement;
+      if (host) add(host);
+    });
+    root.querySelectorAll('[data-press-control][role="group"]').forEach((group) => {
+      if (group.closest?.('[data-testid="videoComponent"]')) return;
+      if (group.querySelector('video, svg[data-icon="icon-player-play"], img[src*="video_thumb"]')) {
+        add(group);
+      }
+    });
+    return out;
+  }
+
+  function getQuoteTweetId(quoteEl) {
+    if (!quoteEl) return "";
+    const fromDataHref = extractTweetIdFromLink(quoteEl.getAttribute?.("data-href") || "");
+    if (fromDataHref) return fromDataHref;
+    const holder = quoteEl.closest?.('[data-href*="/status/"]');
+    if (holder) {
+      const id = extractTweetIdFromLink(holder.getAttribute?.("data-href") || "");
+      if (id) return id;
+    }
+    for (const a of quoteEl.querySelectorAll('a[href*="/status/"]')) {
+      const id = extractTweetIdFromLink(a.getAttribute("href"));
+      if (id) return id;
+    }
+    return "";
+  }
+
   function getArticleTweetId(article) {
-    // Prefer the main tweet timestamp link (not inside a quoted card [role="link"])
+    if (!article) return extractTweetIdFromLink(window.location.pathname);
     const timeLinks = article.querySelectorAll('a[href*="/status/"]');
     for (const a of timeLinks) {
-      if (a.querySelector("time") && !a.closest('[role="link"]')) {
+      if (a.querySelector("time") && !isInsideQuote(a, article)) {
         const id = extractTweetIdFromLink(a.getAttribute("href"));
         if (id) return id;
       }
     }
-    // Single-tweet detail page fallback: URL itself
+    const wrapperHref = article.closest?.('[data-href*="/status/"]')?.getAttribute?.("data-href");
+    if (wrapperHref) {
+      const id = extractTweetIdFromLink(wrapperHref);
+      if (id) return id;
+    }
+    const sibLink = article.parentElement?.querySelector?.(':scope > a[href*="/status/"]');
+    if (sibLink) {
+      const id = extractTweetIdFromLink(sibLink.getAttribute("href"));
+      if (id) return id;
+    }
+    for (const a of timeLinks) {
+      if (isInsideQuote(a, article)) continue;
+      const href = a.getAttribute("href") || "";
+      if (/\/(?:photo|video|analytics|likes|retweets|quotes)\b/.test(href)) continue;
+      const id = extractTweetIdFromLink(href);
+      if (id) return id;
+    }
     const pageId = extractTweetIdFromLink(window.location.pathname);
     if (pageId && article.querySelector('a[href*="/analytics"], a[href*="/likes"], a[href*="/retweets"]')) {
       return pageId;
     }
     for (const a of timeLinks) {
+      if (isInsideQuote(a, article)) continue;
       const id = extractTweetIdFromLink(a.getAttribute("href"));
       if (id) return id;
     }
     return pageId || "";
   }
 
-  function getContainerThumbKeys(videoElContainer) {
+  function getContainerThumbKeys(container) {
     const keys = [];
-    const video = videoElContainer.querySelector("video");
+    const video = container.querySelector("video");
     if (video?.poster) {
       const k = normalizeThumbKey(video.poster);
       if (k) keys.push(k);
     }
-    const imgs = videoElContainer.querySelectorAll('img[src*="pbs.twimg.com"]');
-    for (const img of imgs) {
+    for (const img of container.querySelectorAll('img[src*="pbs.twimg.com"]')) {
       const k = normalizeThumbKey(img.src);
       if (k && !keys.includes(k)) keys.push(k);
     }
@@ -222,225 +547,239 @@
     if (!tweetId) return Promise.resolve(null);
     if (tweetCache.has(tweetId)) return Promise.resolve(tweetCache.get(tweetId));
     if (pendingFallback.has(tweetId)) return pendingFallback.get(tweetId);
-
-    const p = new Promise((resolve) => {
-      chrome.runtime.sendMessage({ type: "FETCH_FALLBACK", tweetId }, (res) => {
-        pendingFallback.delete(tweetId);
+    const p = sendRuntimeMessage({ type: "FETCH_FALLBACK", tweetId })
+      .then((res) => {
         if (res?.ok && res.tweets) {
           ingestTweets(res.tweets);
-          resolve(tweetCache.get(tweetId) || Object.values(res.tweets)[0] || null);
-        } else {
-          resolve(null);
+          return tweetCache.get(tweetId) || Object.values(res.tweets)[0] || null;
         }
-      });
-    });
+        return null;
+      })
+      .catch(() => null)
+      .finally(() => pendingFallback.delete(tweetId));
     pendingFallback.set(tweetId, p);
     return p;
   }
 
   function resolveVideoForPlayer(playerEl) {
-    // 1. Exact 1-to-1 match by video poster / thumbnail URL (works in 4-video grids & quotes!)
-    const thumbKeys = getContainerThumbKeys(playerEl);
-    for (const k of thumbKeys) {
-      if (thumbCache.has(k)) {
-        return thumbCache.get(k);
+    for (const k of getContainerThumbKeys(playerEl)) {
+      if (thumbCache.has(k)) return thumbCache.get(k);
+    }
+    const article = getClosestTweetArticle(playerEl);
+    if (!article) return null;
+    const qFrame = getQuoteFrame(playerEl, article);
+    if (qFrame) {
+      const qTid = getQuoteTweetId(qFrame);
+      const qTweet = qTid ? tweetCache.get(qTid) : null;
+      if (qTweet && qTweet.videos.length > 0) {
+        const qPlayers = findVideoPlayers(qFrame);
+        const qIdx = qPlayers.indexOf(playerEl);
+        return qIdx >= 0 && qIdx < qTweet.videos.length
+          ? { video: qTweet.videos[qIdx], indexInTweet: qIdx, tweet: qTweet }
+          : { video: qTweet.videos[0], indexInTweet: 0, tweet: qTweet };
       }
     }
-
-    // 2. Ordinal match within the same article (excluding quoted tweets if player is outside quote)
-    const article = playerEl.closest('article[data-testid="tweet"]');
-    if (!article) return null;
-    const tweetId = getArticleTweetId(article);
-    const tweet = tweetCache.get(tweetId);
+    const tweet = tweetCache.get(getArticleTweetId(article));
     if (!tweet || tweet.videos.length === 0) return null;
-
-    const isInsideQuote = Boolean(playerEl.closest('[role="link"]'));
-    const allPlayers = Array.from(article.querySelectorAll('[data-testid="videoComponent"]')).filter(
-      (el) => Boolean(el.closest('[role="link"]')) === isInsideQuote
-    );
+    const inQuote = Boolean(qFrame);
+    const allPlayers = findVideoPlayers(article).filter((el) => isInsideQuote(el, article) === inQuote);
     const idx = allPlayers.indexOf(playerEl);
-    if (idx >= 0 && idx < tweet.videos.length) {
-      return { video: tweet.videos[idx], indexInTweet: idx, tweet };
-    }
-    return { video: tweet.videos[0], indexInTweet: 0, tweet };
+    return idx >= 0 && idx < tweet.videos.length
+      ? { video: tweet.videos[idx], indexInTweet: idx, tweet }
+      : { video: tweet.videos[0], indexInTweet: 0, tweet };
   }
 
   function buildFilename(tweet, video, idx, variant) {
     const user = (tweet?.screenName || video?.screenName || "x").replace(/[^a-zA-Z0-9_-]/g, "");
     const tid = tweet?.tweetId || video?.tweetId || Date.now();
-    const total = tweet?.videos?.length || 1;
-    const suffix = total > 1 ? `_v${idx + 1}` : "";
+    const suffix = (tweet?.videos?.length || 1) > 1 ? `_v${idx + 1}` : "";
     const q = variant?.shortLabel ? `_${variant.shortLabel}` : "";
     return `x_${user}_${tid}${suffix}${q}.mp4`;
   }
 
   function triggerDownload(url, filename) {
-    return new Promise((resolve) => {
-      chrome.runtime.sendMessage({ type: "DOWNLOAD_VIDEO", url, filename }, (res) => {
-        resolve(Boolean(res?.ok));
-      });
-    });
+    return sendRuntimeMessage({ type: "DOWNLOAD_VIDEO", url, filename })
+      .then((res) => ({ ok: Boolean(res?.ok), error: res?.error || "" }))
+      .catch((err) => ({ ok: false, error: err?.message || "" }));
   }
 
-  async function downloadSingleVideo(resolved, variantIndex = 0) {
+  async function downloadSingleVideo(resolved, variantIndex = 0, feedbackBtn = null, retryFn = null) {
     const t = tr();
-    if (!resolved || !resolved.video) {
+    if (!resolved?.video) {
       showToast(t.videoNotLoaded, true);
-      return;
+      if (feedbackBtn && isContextAlive()) {
+        setBtnState(feedbackBtn, "err", {
+          error: t.videoNotLoaded,
+          retryFn: retryFn || (() => downloadSingleVideo(resolved, variantIndex, feedbackBtn, retryFn)),
+        });
+      }
+      return false;
     }
     const variant = resolved.video.variants[variantIndex] || resolved.video.variants[0];
     const filename = buildFilename(resolved.tweet, resolved.video, resolved.indexInTweet, variant);
-    const ok = await triggerDownload(variant.url, filename);
-    if (ok) {
+    const estLabel = estimateVideoLabel(resolved.video, variant);
+    if (feedbackBtn) setBtnState(feedbackBtn, "busy", { label: estLabel || "…" });
+
+    const res = await triggerDownload(variant.url, filename);
+    if (res.ok) {
+      if (feedbackBtn) setBtnState(feedbackBtn, "done", { label: estLabel });
       showToast(t.downloadingFile(filename));
-    } else {
-      showToast(t.downloadFailed, true);
+      return true;
     }
+    const errMsg = res.error || t.downloadFailed;
+    showToast(errMsg, true);
+    if (feedbackBtn && isContextAlive()) {
+      setBtnState(feedbackBtn, "err", {
+        error: errMsg,
+        retryFn: () => downloadSingleVideo(resolved, variantIndex, feedbackBtn, retryFn),
+      });
+    }
+    return false;
   }
 
-  function openQualityMenu(anchorEl, resolved) {
+  async function downloadAllTweetVideos(tweet, feedbackBtn) {
+    const total = tweet.videos.length;
+    let okCount = 0;
+    let lastError = "";
+    for (let i = 0; i < total; i++) {
+      const pct = Math.round((i / total) * 100);
+      if (feedbackBtn) setBtnState(feedbackBtn, "busy", { label: `${pct}%` });
+      const v = tweet.videos[i];
+      const best = v.variants[0];
+      const res = await triggerDownload(best.url, buildFilename(tweet, v, i, best));
+      if (res.ok) okCount++;
+      else if (res.error) lastError = res.error;
+      if (feedbackBtn) setBtnState(feedbackBtn, "busy", { label: `${Math.round(((i + 1) / total) * 100)}%` });
+      if (i + 1 < total) await new Promise((r) => trackTimer(r, 180));
+    }
+    if (okCount === 0) {
+      const errMsg = lastError || tr().downloadFailed;
+      showToast(errMsg, true);
+      if (feedbackBtn && isContextAlive()) {
+        setBtnState(feedbackBtn, "err", {
+          error: errMsg,
+          retryFn: () => downloadAllTweetVideos(tweet, feedbackBtn),
+        });
+      }
+      return;
+    }
+    if (feedbackBtn) setBtnState(feedbackBtn, "done", { label: `${okCount}/${total}` });
+    showToast(tr().startedDownloads(okCount, total));
+  }
+
+  function createMenu(titleText) {
     closeMenu();
-    const t = tr();
     const menu = document.createElement("div");
     menu.className = "xmvdl-menu";
-
     const title = document.createElement("div");
     title.className = "xmvdl-menu-title";
-    const total = resolved.tweet?.videos?.length || 1;
-    title.textContent =
-      total > 1
-        ? t.videoOf(resolved.indexInTweet + 1, total)
-        : resolved.video.isGif
-          ? t.downloadGif
-          : t.chooseQuality;
+    title.textContent = titleText;
     menu.appendChild(title);
-
-    resolved.video.variants.forEach((variant, vIdx) => {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "xmvdl-menu-item";
-      btn.innerHTML = `<span>${variant.label}</span><span class="xmvdl-badge">${vIdx === 0 ? "MAX" : "MP4"}</span>`;
-      btn.addEventListener("click", (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        closeMenu();
-        downloadSingleVideo(resolved, vIdx);
-      });
-      menu.appendChild(btn);
-    });
-
-    positionMenu(menu, anchorEl);
+    return menu;
   }
 
-  function openMultiTweetMenu(anchorEl, tweet) {
-    closeMenu();
-    const t = tr();
-    const menu = document.createElement("div");
-    menu.className = "xmvdl-menu";
-
-    const header = document.createElement("div");
-    header.className = "xmvdl-menu-title";
-    header.textContent = t.videosInPost(tweet.videos.length);
-    menu.appendChild(header);
-
-    // Download ALL button
-    const allBtn = document.createElement("button");
-    allBtn.type = "button";
-    allBtn.className = "xmvdl-menu-item xmvdl-menu-primary";
-    allBtn.innerHTML = `<span>${t.downloadAllMax(tweet.videos.length)}</span><span class="xmvdl-badge">ALL</span>`;
-    allBtn.addEventListener("click", async (e) => {
+  function createMenuBtn(label, badge, primary, onClick) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = `xmvdl-menu-item${primary ? " xmvdl-menu-primary" : ""}`;
+    btn.innerHTML = `<span>${label}</span><span class="xmvdl-badge">${badge}</span>`;
+    btn.addEventListener("click", (e) => {
       e.preventDefault();
       e.stopPropagation();
       closeMenu();
-      let okCount = 0;
-      for (let i = 0; i < tweet.videos.length; i++) {
-        const v = tweet.videos[i];
-        const best = v.variants[0];
-        const fn = buildFilename(tweet, v, i, best);
-        const ok = await triggerDownload(best.url, fn);
-        if (ok) okCount++;
-        await new Promise((r) => setTimeout(r, 180));
-      }
-      showToast(tr().startedDownloads(okCount, tweet.videos.length));
+      onClick();
     });
-    menu.appendChild(allBtn);
+    return btn;
+  }
 
+  function addMenuSep(menu) {
     const sep = document.createElement("div");
     sep.className = "xmvdl-menu-sep";
     menu.appendChild(sep);
-
-    tweet.videos.forEach((v, idx) => {
-      const best = v.variants[0];
-      const dur = v.durationMs ? ` · ${Math.round(v.durationMs / 1000)}${t.secUnit}` : "";
-      const row = document.createElement("button");
-      row.type = "button";
-      row.className = "xmvdl-menu-item";
-      row.innerHTML = `<span>${t.videoRow(idx + 1, dur)}</span><span class="xmvdl-badge">${best.shortLabel}</span>`;
-      row.addEventListener("click", (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        closeMenu();
-        downloadSingleVideo({ video: v, indexInTweet: idx, tweet }, 0);
-      });
-      menu.appendChild(row);
-    });
-
-    positionMenu(menu, anchorEl);
   }
 
   function positionMenu(menu, anchorEl) {
+    menu.dataset.xmvdlInstance = INSTANCE_ID;
     document.body.appendChild(menu);
     const rect = anchorEl.getBoundingClientRect();
     const mw = menu.offsetWidth || 220;
     const mh = menu.offsetHeight || 160;
-
     let left = rect.right - mw;
     if (left < 10) left = Math.max(10, rect.left);
     if (left + mw > window.innerWidth - 10) left = window.innerWidth - mw - 10;
-
     let top = rect.bottom + 6;
-    if (top + mh > window.innerHeight - 10) {
-      top = Math.max(10, rect.top - mh - 6);
-    }
-
+    if (top + mh > window.innerHeight - 10) top = Math.max(10, rect.top - mh - 6);
     menu.style.left = `${left}px`;
     menu.style.top = `${top}px`;
     activeMenu = menu;
   }
 
-  // Inject floating [↓] + [▾] overlay button directly on EVERY video player
-  function ensurePlayerButton(playerEl) {
-    if (playerEl.querySelector(":scope > .xmvdl-overlay")) return;
+  function openQualityMenu(anchorEl, resolved, feedbackBtn = null) {
+    const t = tr();
+    const total = resolved.tweet?.videos?.length || 1;
+    const title =
+      total > 1 ? t.videoOf(resolved.indexInTweet + 1, total) : resolved.video.isGif ? t.downloadGif : t.chooseQuality;
+    const menu = createMenu(title);
+    resolved.video.variants.forEach((variant, vIdx) => {
+      menu.appendChild(
+        createMenuBtn(variant.label, vIdx === 0 ? "MAX" : "MP4", false, () =>
+          downloadSingleVideo(resolved, vIdx, feedbackBtn)
+        )
+      );
+    });
+    positionMenu(menu, anchorEl);
+  }
 
-    // Ensure positioning context without breaking X layout
-    const style = window.getComputedStyle(playerEl);
-    if (style.position === "static") {
-      playerEl.style.position = "relative";
+  function openMultiTweetMenu(anchorEl, tweet) {
+    const t = tr();
+    const menu = createMenu(t.videosInPost(tweet.videos.length));
+    menu.appendChild(createMenuBtn(t.downloadAllMax(tweet.videos.length), "ALL", true, () => downloadAllTweetVideos(tweet, anchorEl)));
+    addMenuSep(menu);
+    tweet.videos.forEach((v, idx) => {
+      const best = v.variants[0];
+      const dur = v.durationMs ? ` · ${Math.round(v.durationMs / 1000)}${t.secUnit}` : "";
+      menu.appendChild(
+        createMenuBtn(t.videoRow(idx + 1, dur), best.shortLabel, false, () =>
+          downloadSingleVideo({ video: v, indexInTweet: idx, tweet }, 0, anchorEl)
+        )
+      );
+    });
+    positionMenu(menu, anchorEl);
+  }
+
+  function ensurePlayerButton(playerEl) {
+    const existing = playerEl.querySelector(":scope > .xmvdl-overlay");
+    if (existing) {
+      if (existing.dataset.xmvdlInstance === INSTANCE_ID) return;
+      existing.remove();
     }
+    if (window.getComputedStyle(playerEl).position === "static") playerEl.style.position = "relative";
 
     const wrap = document.createElement("div");
     wrap.className = "xmvdl-overlay";
+    wrap.dataset.xmvdlInstance = INSTANCE_ID;
 
-    const dlBtn = document.createElement("button");
-    dlBtn.type = "button";
+    const dlBtn = initBtn(document.createElement("button"), tr().playerDlTitle, DOWNLOAD_SVG);
     dlBtn.className = "xmvdl-btn";
-    dlBtn.title = tr().playerDlTitle;
-    dlBtn.innerHTML = DOWNLOAD_SVG;
-
-    const qualityBtn = document.createElement("button");
-    qualityBtn.type = "button";
+    const qualityBtn = initBtn(document.createElement("button"), tr().playerQualityTitle, "▾");
     qualityBtn.className = "xmvdl-btn xmvdl-btn-caret";
-    qualityBtn.title = tr().playerQualityTitle;
-    qualityBtn.textContent = "▾";
 
     const resolveWithFallback = async () => {
       let resolved = resolveVideoForPlayer(playerEl);
       if (!resolved) {
-        const article = playerEl.closest('article[data-testid="tweet"]');
-        const tid = article ? getArticleTweetId(article) : extractTweetIdFromLink(window.location.pathname);
-        if (tid) {
-          await fetchFallbackTweet(tid);
+        const article = getClosestTweetArticle(playerEl);
+        const qFrame = article ? getQuoteFrame(playerEl, article) : null;
+        const qTid = qFrame ? getQuoteTweetId(qFrame) : "";
+        if (qTid) {
+          await fetchFallbackTweet(qTid);
           resolved = resolveVideoForPlayer(playerEl);
+        }
+        if (!resolved) {
+          const tid = article ? getArticleTweetId(article) : extractTweetIdFromLink(window.location.pathname);
+          if (tid && tid !== qTid) {
+            await fetchFallbackTweet(tid);
+            resolved = resolveVideoForPlayer(playerEl);
+          }
         }
       }
       return resolved;
@@ -451,33 +790,42 @@
       e.stopPropagation();
     };
 
-    dlBtn.addEventListener("pointerdown", stopAll);
+    const runDownload = async () => {
+      if (dlBtn._xmvdlState === "busy") return;
+      setBtnState(dlBtn, "busy");
+      const resolved = await resolveWithFallback();
+      await downloadSingleVideo(resolved, 0, dlBtn, runDownload);
+    };
+
+    dlBtn.addEventListener("pointerdown", (e) => { stopAll(e); flashPress(dlBtn); });
     dlBtn.addEventListener("mousedown", stopAll);
     dlBtn.addEventListener("click", async (e) => {
       stopAll(e);
-      dlBtn.classList.add("xmvdl-busy");
-      const resolved = await resolveWithFallback();
-      dlBtn.classList.remove("xmvdl-busy");
-      await downloadSingleVideo(resolved, 0);
+      flashPress(dlBtn);
+      const retry = tryRunRetry(dlBtn);
+      if (retry) return retry;
+      await runDownload();
     });
     dlBtn.addEventListener("contextmenu", async (e) => {
       stopAll(e);
+      if (dlBtn._xmvdlState === "busy") return;
+      setBtnState(dlBtn, "busy");
       const resolved = await resolveWithFallback();
-      if (resolved) openQualityMenu(dlBtn, resolved);
+      setBtnState(dlBtn, "idle");
+      if (resolved) openQualityMenu(dlBtn, resolved, dlBtn);
     });
 
-    qualityBtn.addEventListener("pointerdown", stopAll);
+    qualityBtn.addEventListener("pointerdown", (e) => { stopAll(e); flashPress(qualityBtn); });
     qualityBtn.addEventListener("mousedown", stopAll);
     qualityBtn.addEventListener("click", async (e) => {
       stopAll(e);
-      qualityBtn.classList.add("xmvdl-busy");
+      flashPress(qualityBtn);
+      if (qualityBtn._xmvdlState === "busy") return;
+      setBtnState(qualityBtn, "busy");
       const resolved = await resolveWithFallback();
-      qualityBtn.classList.remove("xmvdl-busy");
-      if (resolved) {
-        openQualityMenu(qualityBtn, resolved);
-      } else {
-        showToast(tr().streamNotFound, true);
-      }
+      setBtnState(qualityBtn, "idle");
+      if (resolved) openQualityMenu(qualityBtn, resolved, dlBtn);
+      else showToast(tr().streamNotFound, true);
     });
 
     wrap.appendChild(dlBtn);
@@ -486,10 +834,29 @@
   }
 
   function extractArticleAuthor(article) {
-    const userLink = article.querySelector('[data-testid="User-Name"] a[href^="/"]');
-    const href = userLink?.getAttribute("href") || "";
-    const m = href.match(/^\/([A-Za-z0-9_]+)/);
-    return m ? m[1] : "x";
+    if (!article) return "x";
+    const legacyHref = article.querySelector('[data-testid="User-Name"] a[href^="/"]')?.getAttribute("href") || "";
+    const lm = legacyHref.match(/^\/([A-Za-z0-9_]+)/);
+    if (lm) return lm[1];
+    const dataHref = article.closest?.('[data-href*="/status/"]')?.getAttribute?.("data-href") || "";
+    const dm = dataHref.match(/^\/([A-Za-z0-9_]+)\/status\//);
+    if (dm && dm[1] !== "i") return dm[1];
+    for (const a of article.querySelectorAll('.x-middot-group a[href^="/"]')) {
+      if (isInsideQuote(a, article)) continue;
+      const m = (a.getAttribute("href") || "").match(/^\/([A-Za-z0-9_]+)$/);
+      if (m && m[1] !== "i") return m[1];
+    }
+    for (const img of article.querySelectorAll('img[alt^="@"]')) {
+      if (isInsideQuote(img, article)) continue;
+      const handle = (img.getAttribute("alt") || "").slice(1).replace(/[^A-Za-z0-9_]/g, "");
+      if (handle) return handle;
+    }
+    for (const a of article.querySelectorAll('a[href*="/status/"]')) {
+      if (isInsideQuote(a, article)) continue;
+      const m = (a.getAttribute("href") || "").match(/^\/([A-Za-z0-9_]+)\/status\//);
+      if (m && m[1] !== "i") return m[1];
+    }
+    return "x";
   }
 
   function loadImage(src) {
@@ -501,61 +868,54 @@
     });
   }
 
-  function captureVisibleTab() {
-    return new Promise((resolve, reject) => {
-      chrome.runtime.sendMessage({ type: "CAPTURE_VISIBLE_TAB" }, (res) => {
-        if (res?.ok && res.dataUrl) resolve(res.dataUrl);
-        else reject(new Error(res?.error || "captureVisibleTab failed"));
-      });
-    });
+  async function captureVisibleTab() {
+    const res = await sendRuntimeMessage({ type: "CAPTURE_VISIBLE_TAB" });
+    if (res?.ok && res.dataUrl) return res.dataUrl;
+    throw new Error(res?.error || "captureVisibleTab failed");
   }
 
-  function waitFrames(ms = 70) {
-    return new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, ms))));
-  }
+  const waitFrames = (ms = 70) =>
+    new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => trackTimer(r, ms))));
 
   function isOpaqueColor(colorStr) {
     if (!colorStr || colorStr === "transparent") return false;
     const m = colorStr.match(/rgba?\(\s*[\d.]+\s*,\s*[\d.]+\s*,\s*[\d.]+(?:\s*,\s*([\d.]+))?\s*\)/i);
-    if (!m) return true;
-    return m[1] === undefined ? true : parseFloat(m[1]) > 0.05;
+    return !m || m[1] === undefined ? true : parseFloat(m[1]) > 0.05;
   }
 
   function getMainAvatar(article) {
-    const avatars = article.querySelectorAll('[data-testid="Tweet-User-Avatar"]');
+    const avatars = article.querySelectorAll('[data-testid="Tweet-User-Avatar"], [data-post-avatar="true"], .x-avatar');
     for (const av of avatars) {
-      if (!av.closest('[role="link"]')) return av;
+      if (!isInsideQuote(av, article)) return av;
     }
     return avatars[0] || null;
   }
 
-  // Detect X's vertical 2px thread connector line above/below the tweet's main avatar
+  function getTimelineCell(article) {
+    return article?.closest?.('[data-testid="cellInnerDiv"]') || article?.closest?.("li") || null;
+  }
+
   function getThreadConnectors(article) {
     const avatar = getMainAvatar(article);
     if (!avatar) return { hasUp: false, hasDown: false };
     const avRect = avatar.getBoundingClientRect();
     if (avRect.width < 10 || avRect.height < 10) return { hasUp: false, hasDown: false };
     const avCenterX = (avRect.left + avRect.right) / 2;
-    const scope = article.closest('[data-testid="cellInnerDiv"]') || article;
+    const scope = getTimelineCell(article) || article;
 
     let hasUp = false;
     let hasDown = false;
-    const candidates = scope.querySelectorAll("div, span");
-    for (const el of candidates) {
-      if (avatar.contains(el) || el.contains(avatar)) continue;
-      if (el.closest('[role="link"]')) continue;
+    for (const el of scope.querySelectorAll("div, span")) {
+      if (avatar.contains(el) || el.contains(avatar) || isInsideQuote(el, article)) continue;
       const r = el.getBoundingClientRect();
       if (r.width < 1 || r.width > 5 || r.height < 8) continue;
-      const cx = (r.left + r.right) / 2;
-      if (Math.abs(cx - avCenterX) > 10) continue;
-
+      if (Math.abs((r.left + r.right) / 2 - avCenterX) > 10) continue;
       const st = window.getComputedStyle(el);
       const visibleLine =
         isOpaqueColor(st.backgroundColor) ||
         (parseFloat(st.borderLeftWidth) >= 1 && isOpaqueColor(st.borderLeftColor)) ||
         (parseFloat(st.borderRightWidth) >= 1 && isOpaqueColor(st.borderRightColor));
       if (!visibleLine) continue;
-
       if (r.top >= avRect.bottom - 8) hasDown = true;
       if (r.bottom <= avRect.top + 8) hasUp = true;
       if (hasUp && hasDown) break;
@@ -564,75 +924,44 @@
   }
 
   function getTimelineCellArticle(cell) {
-    if (!cell || cell.getAttribute?.("data-testid") !== "cellInnerDiv") return null;
-    return cell.querySelector('article[data-testid="tweet"]');
+    if (!cell) return null;
+    const isCell = cell.getAttribute?.("data-testid") === "cellInnerDiv" || cell.tagName === "LI";
+    if (!isCell) return null;
+    return findTweetArticles(cell)[0] || null;
   }
 
-  // Collect all contiguous tweets connected to `article` via vertical thread lines
-  function getConnectedThreadArticles(article) {
-    const cell = article?.closest('[data-testid="cellInnerDiv"]');
-    if (!cell) return article ? [article] : [];
-
-    const chain = [article];
-
-    // Walk UP through previous timeline cells
-    let curCell = cell;
+  function walkThreadDir(article, dir, limit = 40, seen = null) {
+    const out = [];
+    let curCell = getTimelineCell(article);
+    if (!curCell) return out;
     let curConn = getThreadConnectors(article);
-    for (let steps = 0; steps < 40; steps++) {
-      const prevCell = curCell.previousElementSibling;
-      const prevArt = getTimelineCellArticle(prevCell);
-      if (!prevArt) break;
-      const prevConn = getThreadConnectors(prevArt);
-      if (!curConn.hasUp && !prevConn.hasDown) break;
-      chain.unshift(prevArt);
-      curCell = prevCell;
-      curConn = prevConn;
+    while (curCell && out.length < limit) {
+      const adjCell = dir < 0 ? curCell.previousElementSibling : curCell.nextElementSibling;
+      const adjArt = getTimelineCellArticle(adjCell);
+      if (!adjArt || (seen && seen.includes(adjArt))) break;
+      const adjConn = getThreadConnectors(adjArt);
+      const linked = dir < 0 ? curConn.hasUp || adjConn.hasDown : curConn.hasDown || adjConn.hasUp;
+      if (!linked) break;
+      out.push(adjArt);
+      curCell = adjCell;
+      curConn = adjConn;
     }
+    return out;
+  }
 
-    // Walk DOWN through next timeline cells
-    curCell = cell;
-    curConn = getThreadConnectors(article);
-    for (let steps = 0; steps < 40; steps++) {
-      const nextCell = curCell.nextElementSibling;
-      const nextArt = getTimelineCellArticle(nextCell);
-      if (!nextArt) break;
-      const nextConn = getThreadConnectors(nextArt);
-      if (!curConn.hasDown && !nextConn.hasUp) break;
-      chain.push(nextArt);
-      curCell = nextCell;
-      curConn = nextConn;
-    }
-
-    return chain;
+  function getConnectedThreadArticles(article) {
+    if (!getTimelineCell(article)) return article ? [article] : [];
+    return [...walkThreadDir(article, -1).reverse(), article, ...walkThreadDir(article, 1)];
   }
 
   function openScreenshotMenu(anchorEl, singleTarget, threadArticles) {
-    closeMenu();
     const t = tr();
-    const menu = document.createElement("div");
-    menu.className = "xmvdl-menu";
-
     const count = threadArticles.length;
-    const header = document.createElement("div");
-    header.className = "xmvdl-menu-title";
-    header.textContent = t.shotThreadTitle(count);
-    menu.appendChild(header);
-
-    const makeRow = (label, badgeText, isPrimary, onCopy, onSave) => {
+    const menu = createMenu(t.shotThreadTitle(count));
+    const makeRow = (label, primary, onCopy, onSave) => {
       const row = document.createElement("div");
       row.className = "xmvdl-menu-row";
-
-      const mainBtn = document.createElement("button");
-      mainBtn.type = "button";
-      mainBtn.className = `xmvdl-menu-item${isPrimary ? " xmvdl-menu-primary" : ""}`;
-      mainBtn.innerHTML = `<span>${label}</span><span class="xmvdl-badge">${badgeText}</span>`;
-      mainBtn.addEventListener("click", (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        closeMenu();
-        onCopy();
-      });
-
+      row.appendChild(createMenuBtn(label, t.clipboardBadge, primary, onCopy));
       const dlBtn = document.createElement("button");
       dlBtn.type = "button";
       dlBtn.className = "xmvdl-menu-icon-btn";
@@ -644,49 +973,38 @@
         closeMenu();
         onSave();
       });
-
-      row.appendChild(mainBtn);
       row.appendChild(dlBtn);
       return row;
     };
-
     menu.appendChild(
       makeRow(
         t.fullThread(count),
-        t.clipboardBadge,
         true,
-        () => captureScreenshotTargets(threadArticles, false, true),
-        () => captureScreenshotTargets(threadArticles, true, true)
+        () => captureScreenshotTargets(threadArticles, false, true, anchorEl),
+        () => captureScreenshotTargets(threadArticles, true, true, anchorEl)
       )
     );
-
-    const sep = document.createElement("div");
-    sep.className = "xmvdl-menu-sep";
-    menu.appendChild(sep);
-
+    addMenuSep(menu);
     menu.appendChild(
       makeRow(
         t.onlyThisTweet,
-        t.clipboardBadge,
         false,
-        () => captureScreenshotTargets([singleTarget], false, false),
-        () => captureScreenshotTargets([singleTarget], true, false)
+        () => captureScreenshotTargets([singleTarget], false, false, anchorEl),
+        () => captureScreenshotTargets([singleTarget], true, false, anchorEl)
       )
     );
-
     positionMenu(menu, anchorEl);
   }
 
-  // Pixel-perfect single tweet, quote-tweet, long X Article, or full multi-tweet thread screenshot!
-  async function captureScreenshotTargets(targetsInput, saveToDisk = false, isThreadMode = false) {
+  async function captureScreenshotTargets(targetsInput, saveToDisk = false, isThreadMode = false, feedbackBtn = null) {
     const initialTargets = (Array.isArray(targetsInput) ? targetsInput : [targetsInput]).filter(Boolean);
     if (initialTargets.length === 0) return;
 
     closeMenu();
+    if (feedbackBtn) setBtnState(feedbackBtn, "busy", { label: "0%" });
+
     const origScrollX = window.scrollX;
     const origScrollY = window.scrollY;
-
-    // Temporarily hide sticky bars, floating Grok/DM widgets, and our own buttons so nothing photobombs the capture
     const hiddenNodes = [];
     const hideEl = (el) => {
       if (!el || el.dataset.__xmvdlHidden) return;
@@ -694,30 +1012,37 @@
       el.dataset.__xmvdlHidden = "1";
       el.style.visibility = "hidden";
     };
+    const restorePage = () => {
+      while (hiddenNodes.length > 0) {
+        const [el, prev] = hiddenNodes.pop();
+        el.style.visibility = prev;
+        el.dataset.__xmvdlHidden = "";
+      }
+      window.scrollTo({ left: origScrollX, top: origScrollY, behavior: "instant" });
+    };
 
     const hideChromeOverlays = (activeTargets) => {
-      document.querySelectorAll(".xmvdl-overlay, .xmvdl-action-btn, .xmvdl-shot-btn, .xmvdl-toast, .xmvdl-menu").forEach(hideEl);
-      document.querySelectorAll('[data-testid="DMDrawer"], [data-testid="GrokDrawer"], [data-testid="chat-drawer-root"], [data-testid="BottomBar"]').forEach(hideEl);
-      const primary = document.querySelector('[data-testid="primaryColumn"]');
+      document.querySelectorAll(`${UI_SELECTOR}, .xmvdl-toast`).forEach(hideEl);
+      document
+        .querySelectorAll(
+          '[data-testid="DMDrawer"], [data-testid="GrokDrawer"], [data-testid="chat-drawer-root"], [data-testid="BottomBar"], [data-slot="xds-dock-window"], [data-base-ui-portal]'
+        )
+        .forEach(hideEl);
+      const primary = document.querySelector('[data-testid="primaryColumn"], main');
       if (primary) {
-        for (const el of primary.querySelectorAll("div")) {
+        for (const el of primary.querySelectorAll("div, header")) {
           const st = window.getComputedStyle(el);
-          if (st.position === "sticky" || st.position === "fixed") {
-            const r = el.getBoundingClientRect();
-            const overlapsTarget = activeTargets.some((t) => el.contains(t) || t.contains(el));
-            if (r.top <= 10 && r.height > 20 && r.height < 140 && !overlapsTarget) {
-              hideEl(el);
-            }
-          }
+          if (st.position !== "sticky" && st.position !== "fixed") continue;
+          const r = el.getBoundingClientRect();
+          const overlaps = activeTargets.some((t) => el.contains(t) || t.contains(el));
+          if (r.top <= 10 && r.height > 20 && r.height < 140 && !overlaps) hideEl(el);
         }
       }
       for (const el of document.querySelectorAll("body > div div")) {
-        const st = window.getComputedStyle(el);
-        if (st.position === "fixed") {
-          const r = el.getBoundingClientRect();
-          if (r.width > 0 && r.width < 220 && r.height > 0 && r.height < 220 && r.right > window.innerWidth - 120 && r.bottom > window.innerHeight - 200) {
-            hideEl(el);
-          }
+        if (window.getComputedStyle(el).position !== "fixed") continue;
+        const r = el.getBoundingClientRect();
+        if (r.width > 0 && r.width < 220 && r.height > 0 && r.height < 220 && r.right > window.innerWidth - 120 && r.bottom > window.innerHeight - 200) {
+          hideEl(el);
         }
       }
     };
@@ -731,7 +1056,6 @@
       const padCss = 14;
       const MAX_CANVAS_H = 30000;
 
-      // Measure initial bounding region in document coordinates
       let docLeft = Infinity;
       let docRight = -Infinity;
       let docTop = Infinity;
@@ -746,7 +1070,7 @@
 
       const totalCssW = Math.max(1, Math.ceil(docRight - docLeft));
       let totalCssH = Math.max(1, Math.ceil(docBottom - docTop));
-      let outScale = Math.min(dpr, MAX_CANVAS_H / Math.max(1, totalCssH + padCss * 2));
+      const outScale = Math.min(dpr, MAX_CANVAS_H / Math.max(1, totalCssH + padCss * 2));
 
       let canvas = document.createElement("canvas");
       canvas.width = Math.round((totalCssW + padCss * 2) * outScale);
@@ -780,46 +1104,29 @@
           Boolean(firstTarget.querySelector('[data-testid="twitterArticleReadView"], [data-testid="longformRichTextComponent"]')));
 
       const vh = window.innerHeight;
-      const marginTop = 10;
-
       let capturedCssY = 0;
       let sliceIndex = 0;
       let lastCapturedEnd = -1;
 
       while (capturedCssY < totalCssH) {
-        const targetScrollY = Math.max(0, Math.floor(docTop + capturedCssY - marginTop));
-        window.scrollTo({ left: origScrollX, top: targetScrollY, behavior: "instant" });
-        // Respect Chrome's captureVisibleTab 2 calls/sec throttle on multi-slice captures
+        window.scrollTo({ left: origScrollX, top: Math.max(0, Math.floor(docTop + capturedCssY - 10)), behavior: "instant" });
         await waitFrames(sliceIndex === 0 ? 100 : 580);
 
-        // If capturing a long thread, X may mount additional connected tweets below as we scroll down
         if (isThreadMode) {
-          let lastArt = targets[targets.length - 1];
-          if (lastArt && lastArt.isConnected) {
-            let curCell = lastArt.closest('[data-testid="cellInnerDiv"]');
-            let curConn = getThreadConnectors(lastArt);
-            while (curCell && targets.length < 40) {
-              const nextCell = curCell.nextElementSibling;
-              const nextArt = getTimelineCellArticle(nextCell);
-              if (!nextArt || targets.includes(nextArt)) break;
-              const nextConn = getThreadConnectors(nextArt);
-              if (!curConn.hasDown && !nextConn.hasUp) break;
+          const lastArt = targets[targets.length - 1];
+          if (lastArt?.isConnected) {
+            for (const nextArt of walkThreadDir(lastArt, 1, 40 - targets.length, targets)) {
               targets.push(nextArt);
-              const nr = nextArt.getBoundingClientRect();
-              const newBottom = nr.bottom + window.scrollY;
+              const newBottom = nextArt.getBoundingClientRect().bottom + window.scrollY;
               if (newBottom > docBottom) {
                 docBottom = newBottom;
                 growCanvasIfNeeded(Math.ceil(docBottom - docTop));
               }
-              curCell = nextCell;
-              curConn = nextConn;
             }
           }
-          // Re-hide any freshly mounted extension buttons on newly rendered thread tweets
           hideChromeOverlays(targets);
         }
 
-        // Compute current viewport position of the capture region (resilient if top tweet unmounts in virtualized list)
         let regionTopInViewport;
         let regionLeftInViewport = docLeft;
         if (!isThreadMode && firstTarget.isConnected) {
@@ -829,46 +1136,44 @@
         } else {
           regionTopInViewport = docTop - window.scrollY;
           const liveTarget = targets.find((t) => t.isConnected);
-          if (liveTarget) {
-            regionLeftInViewport = liveTarget.getBoundingClientRect().left;
-          }
+          if (liveTarget) regionLeftInViewport = liveTarget.getBoundingClientRect().left;
         }
 
-        const visibleTopInEl = Math.max(0, -regionTopInViewport);
-        const startInEl = Math.max(capturedCssY, visibleTopInEl);
+        const startInEl = Math.max(capturedCssY, Math.max(0, -regionTopInViewport));
         const viewportY = regionTopInViewport + startInEl;
         const maxDrawH = Math.min(totalCssH - startInEl, vh - viewportY);
-
         if (maxDrawH <= 1 || startInEl + maxDrawH <= lastCapturedEnd) break;
 
-        const dataUrl = await captureVisibleTab();
-        const img = await loadImage(dataUrl);
+        const img = await loadImage(await captureVisibleTab());
         const scaleX = img.naturalWidth / window.innerWidth;
         const scaleY = img.naturalHeight / window.innerHeight;
-
         const sx = Math.max(0, Math.round(regionLeftInViewport * scaleX));
         const sy = Math.max(0, Math.round(viewportY * scaleY));
         const sw = Math.min(img.naturalWidth - sx, Math.round(totalCssW * scaleX));
         const sh = Math.min(img.naturalHeight - sy, Math.round(maxDrawH * scaleY));
-
-        const dx = Math.round(padCss * outScale);
-        const dy = Math.round((padCss + startInEl) * outScale);
-        const dw = Math.round(totalCssW * outScale);
-        const dh = Math.round(maxDrawH * outScale);
-
-        ctx.drawImage(img, sx, sy, sw, sh, dx, dy, dw, dh);
+        ctx.drawImage(
+          img,
+          sx,
+          sy,
+          sw,
+          sh,
+          Math.round(padCss * outScale),
+          Math.round((padCss + startInEl) * outScale),
+          Math.round(totalCssW * outScale),
+          Math.round(maxDrawH * outScale)
+        );
 
         lastCapturedEnd = startInEl + maxDrawH;
         capturedCssY = lastCapturedEnd;
         sliceIndex++;
+        if (feedbackBtn) {
+          setBtnState(feedbackBtn, "busy", { label: `${Math.min(99, Math.round((capturedCssY / totalCssH) * 100))}%` });
+        }
         if (sliceIndex >= 80) break;
       }
 
-      for (const [el, prev] of hiddenNodes) {
-        el.style.visibility = prev;
-        delete el.dataset.__xmvdlHidden;
-      }
-      window.scrollTo({ left: origScrollX, top: origScrollY, behavior: "instant" });
+      restorePage();
+      if (feedbackBtn) setBtnState(feedbackBtn, "busy", { label: "PNG" });
 
       const filename = isThreadMode
         ? `x_thread_${author}_${tid}_${targets.length}tweets.png`
@@ -877,13 +1182,16 @@
       const t = tr();
       const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
       if (!blob) throw new Error(t.pngBuildFailed);
-
+      const sizeStr = formatBytes(blob.size);
       const kindLabel = isThreadMode ? t.kindThread(targets.length) : t.kindShot;
 
+      let ok = true;
+      let errMsg = "";
       if (saveToDisk) {
-        const pngDataUrl = canvas.toDataURL("image/png");
-        const ok = await triggerDownload(pngDataUrl, filename);
-        showToast(ok ? t.savedPng(kindLabel, canvas.width, canvas.height, filename) : t.savePngFailed, !ok);
+        const res = await triggerDownload(canvas.toDataURL("image/png"), filename);
+        ok = res.ok;
+        errMsg = res.error || t.savePngFailed;
+        showToast(ok ? t.savedPng(kindLabel, canvas.width, canvas.height, filename) : errMsg, !ok);
       } else {
         try {
           await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
@@ -893,148 +1201,185 @@
               : t.copiedSingle(canvas.width, canvas.height, sliceIndex)
           );
         } catch {
-          const pngDataUrl = canvas.toDataURL("image/png");
-          await triggerDownload(pngDataUrl, filename);
-          showToast(t.fallbackSavedPng(canvas.width, canvas.height, filename));
+          const res = await triggerDownload(canvas.toDataURL("image/png"), filename);
+          ok = res.ok;
+          errMsg = res.error || t.savePngFailed;
+          showToast(ok ? t.fallbackSavedPng(canvas.width, canvas.height, filename) : errMsg, !ok);
+        }
+      }
+      if (feedbackBtn && isContextAlive()) {
+        if (ok) setBtnState(feedbackBtn, "done", { label: sizeStr });
+        else {
+          setBtnState(feedbackBtn, "err", {
+            error: errMsg,
+            retryFn: () => captureScreenshotTargets(initialTargets, saveToDisk, isThreadMode, feedbackBtn),
+          });
         }
       }
     } catch (err) {
-      for (const [el, prev] of hiddenNodes) {
-        el.style.visibility = prev;
-        delete el.dataset.__xmvdlHidden;
+      restorePage();
+      const msg = String(err?.message || err);
+      showToast(tr().shotError(msg), true);
+      if (feedbackBtn && isContextAlive()) {
+        setBtnState(feedbackBtn, "err", {
+          error: msg,
+          retryFn: () => captureScreenshotTargets(initialTargets, saveToDisk, isThreadMode, feedbackBtn),
+        });
       }
-      window.scrollTo({ left: origScrollX, top: origScrollY, behavior: "instant" });
-      showToast(tr().shotError(err?.message || err), true);
     }
   }
 
   function findTweetActionBar(container) {
     const groups = Array.from(container.querySelectorAll('[role="group"]'));
     for (let i = groups.length - 1; i >= 0; i--) {
-      const g = groups[i];
-      if (
-        g.querySelector('[data-testid="reply"], [data-testid="like"], [data-testid="unlike"], [data-testid="retweet"], [data-testid="unretweet"], [data-testid="bookmark"], [data-testid="removeBookmark"]')
-      ) {
-        return g;
-      }
+      if (isInsideQuote(groups[i], container)) continue;
+      if (groups[i].querySelector(ACTION_BAR_SEL)) return groups[i];
     }
-    return groups[groups.length - 1] || null;
+    for (let i = groups.length - 1; i >= 0; i--) {
+      if (groups[i].hasAttribute?.("data-press-control")) continue;
+      if (!isInsideQuote(groups[i], container)) return groups[i];
+    }
+    return null;
   }
 
   function injectShotButton(actionBar, captureTarget, isArticle = false) {
-    if (!actionBar || actionBar.querySelector(".xmvdl-shot-btn")) return;
-    const shotBtn = document.createElement("button");
-    shotBtn.type = "button";
+    if (!actionBar) return;
+    const existing = actionBar.querySelector(".xmvdl-shot-btn");
+    if (existing) {
+      if (existing.dataset.xmvdlInstance === INSTANCE_ID) return;
+      existing.remove();
+    }
+    const shotBtn = initBtn(
+      document.createElement("button"),
+      isArticle ? tr().shotArticleTitle : tr().shotTweetTitle,
+      CAMERA_SVG
+    );
     shotBtn.className = "xmvdl-shot-btn";
-    shotBtn.title = isArticle ? tr().shotArticleTitle : tr().shotTweetTitle;
-    shotBtn.innerHTML = CAMERA_SVG;
+    shotBtn.dataset.xmvdlInstance = INSTANCE_ID;
 
-    shotBtn.addEventListener("click", async (e) => {
+    const handleShot = async (e, forceSave) => {
       e.preventDefault();
       e.stopPropagation();
-      if (!isArticle && captureTarget.matches?.('article[data-testid="tweet"]')) {
-        const thread = getConnectedThreadArticles(captureTarget);
-        if (thread.length > 1) {
-          openScreenshotMenu(shotBtn, captureTarget, thread);
-          return;
-        }
+      flashPress(shotBtn);
+      if (shotBtn._xmvdlState === "busy") return;
+      if (!forceSave) {
+        const retry = tryRunRetry(shotBtn);
+        if (retry) return retry;
       }
-      await captureScreenshotTargets([captureTarget], e.shiftKey, false);
-    });
-    shotBtn.addEventListener("contextmenu", async (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      if (!isArticle && captureTarget.matches?.('article[data-testid="tweet"]')) {
+      if (!isArticle && isTopLevelTweetArticle(captureTarget)) {
         const thread = getConnectedThreadArticles(captureTarget);
-        if (thread.length > 1) {
-          openScreenshotMenu(shotBtn, captureTarget, thread);
-          return;
-        }
+        if (thread.length > 1) return openScreenshotMenu(shotBtn, captureTarget, thread);
       }
-      await captureScreenshotTargets([captureTarget], true, false);
-    });
+      await captureScreenshotTargets([captureTarget], forceSave || e.shiftKey, false, shotBtn);
+    };
 
+    shotBtn.addEventListener("pointerdown", () => flashPress(shotBtn));
+    shotBtn.addEventListener("click", (e) => handleShot(e, false));
+    shotBtn.addEventListener("contextmenu", (e) => handleShot(e, true));
     actionBar.appendChild(shotBtn);
   }
 
-  // Inject native-looking buttons into tweet action bar (Screenshot on ALL tweets + Video download on video tweets)
   function ensureArticleActionButton(article) {
     const actionBar = findTweetActionBar(article);
     if (!actionBar) return;
 
     const hasLongArticle = Boolean(
-      article.querySelector('[data-testid="twitterArticleReadView"], [data-testid="twitterArticleRichTextView"], [data-testid="longformRichTextComponent"]')
+      article.querySelector('[data-testid="twitterArticleReadView"], [data-testid="twitterArticleRichTextView"], [data-testid="longformRichTextComponent"]') ||
+        window.location.pathname.includes("/article/")
     );
     injectShotButton(actionBar, article, hasLongArticle);
 
-    // Video download button on tweets with videos
-    const players = article.querySelectorAll('[data-testid="videoComponent"]');
+    const players = findVideoPlayers(article);
     if (players.length === 0) return;
 
-    const tid = getArticleTweetId(article);
-    const cached = tweetCache.get(tid);
+    const cached = tweetCache.get(getArticleTweetId(article));
     const count = cached?.videos?.length || players.length;
 
     let btn = actionBar.querySelector(".xmvdl-action-btn");
     if (btn) {
-      const badge = btn.querySelector(".xmvdl-action-count");
-      if (badge) badge.textContent = count > 1 ? String(count) : "";
-      return;
+      if (btn.dataset.xmvdlInstance === INSTANCE_ID) {
+        btn._count = count;
+        if (btn._xmvdlState === "idle") {
+          const badge = btn.querySelector(".xmvdl-action-count");
+          if (badge) badge.textContent = count > 1 ? String(count) : "";
+        }
+        return;
+      }
+      btn.remove();
     }
 
     btn = document.createElement("button");
-    btn.type = "button";
     btn.className = "xmvdl-action-btn";
-    btn.title = count > 1 ? tr().actionDlMulti(count) : tr().actionDlSingle;
-    btn.innerHTML = `${DOWNLOAD_SVG}<span class="xmvdl-action-count">${count > 1 ? count : ""}</span>`;
+    btn.dataset.xmvdlInstance = INSTANCE_ID;
+    btn._count = count;
+    initBtn(
+      btn,
+      count > 1 ? tr().actionDlMulti(count) : tr().actionDlSingle,
+      () => `${DOWNLOAD_SVG}<span class="xmvdl-action-count">${btn._count > 1 ? btn._count : ""}</span>`
+    );
 
-    btn.addEventListener("click", async (e) => {
-      e.preventDefault();
-      e.stopPropagation();
+    const runAction = async () => {
+      if (btn._xmvdlState === "busy") return;
       const tweetId = getArticleTweetId(article);
       let tweet = tweetCache.get(tweetId);
       if (!tweet && tweetId) {
-        btn.classList.add("xmvdl-busy");
+        setBtnState(btn, "busy", { label: "…" });
         tweet = await fetchFallbackTweet(tweetId);
-        btn.classList.remove("xmvdl-busy");
+      }
+      if (!tweet || tweet.videos.length === 0) {
+        // Check if video belongs to a quoted tweet inside this article
+        const firstPlayer = findVideoPlayers(article)[0];
+        if (firstPlayer) {
+          const qFrame = getQuoteFrame(firstPlayer, article);
+          const qTid = qFrame ? getQuoteTweetId(qFrame) : "";
+          if (qTid) {
+            tweet = tweetCache.get(qTid) || (await fetchFallbackTweet(qTid));
+          }
+        }
       }
       if (!tweet || tweet.videos.length === 0) {
         showToast(tr().videoNotInCache, true);
+        if (isContextAlive()) setBtnState(btn, "err", { error: tr().videoNotInCache, retryFn: runAction });
         return;
       }
       if (tweet.videos.length === 1) {
-        await downloadSingleVideo({ video: tweet.videos[0], indexInTweet: 0, tweet }, 0);
+        await downloadSingleVideo({ video: tweet.videos[0], indexInTweet: 0, tweet }, 0, btn, runAction);
       } else {
+        setBtnState(btn, "idle");
         openMultiTweetMenu(btn, tweet);
       }
-    });
+    };
 
+    btn.addEventListener("pointerdown", () => flashPress(btn));
+    btn.addEventListener("click", async (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      flashPress(btn);
+      const retry = tryRunRetry(btn);
+      if (retry) return retry;
+      await runAction();
+    });
     actionBar.appendChild(btn);
   }
 
-  // Handle standalone X Article views that may sit outside article[data-testid="tweet"]
   function ensureStandaloneArticleButton() {
     document.querySelectorAll('[data-testid="twitterArticleReadView"]').forEach((view) => {
-      const outerArticle = view.closest('article[data-testid="tweet"]');
-      const captureTarget = outerArticle || view;
-      // Find ALL action bars inside the article (top bar under title + bottom bar at end of article)
-      const groups = Array.from(captureTarget.querySelectorAll('[role="group"]'));
-      for (const g of groups) {
-        if (g.querySelector('[data-testid="reply"], [data-testid="like"], [data-testid="unlike"], [data-testid="bookmark"], [data-testid="removeBookmark"]')) {
-          injectShotButton(g, captureTarget, true);
-        }
+      const captureTarget = getClosestTweetArticle(view) || view;
+      for (const g of captureTarget.querySelectorAll('[role="group"]')) {
+        if (g.querySelector(ACTION_BAR_SEL)) injectShotButton(g, captureTarget, true);
       }
     });
   }
 
   function scanDom() {
-    document.querySelectorAll('[data-testid="videoComponent"]').forEach(ensurePlayerButton);
-    document.querySelectorAll('article[data-testid="tweet"]').forEach(ensureArticleActionButton);
+    if (!isContextAlive()) return teardown();
+    findVideoPlayers(document).forEach(ensurePlayerButton);
+    findTweetArticles(document).forEach(ensureArticleActionButton);
     ensureStandaloneArticleButton();
   }
 
-  let scanTimer = null;
   function scheduleScan() {
+    if (!isContextAlive()) return teardown();
     if (scanTimer) return;
     scanTimer = setTimeout(() => {
       scanTimer = null;
@@ -1042,7 +1387,8 @@
     }, 180);
   }
 
-  const observer = new MutationObserver(scheduleScan);
+  removeStaleUi();
+  observer = new MutationObserver(scheduleScan);
   observer.observe(document.documentElement, { childList: true, subtree: true });
   scanDom();
 })();

@@ -11,7 +11,7 @@ Chromium Manifest V3 extension for X (`x.com`) that downloads every video/GIF at
 </p>
 
 <p align="center">
-  <a href="https://github.com/1qqqqz/x-multi-video-dl/releases/tag/v1.3.0">Watch full 1080p 60fps MP4 &amp; download release ZIP</a>
+  <a href="https://github.com/1qqqqz/x-multi-video-dl/releases/latest">Watch full 1080p 60fps MP4 &amp; download latest release ZIP</a>
 </p>
 
 ---

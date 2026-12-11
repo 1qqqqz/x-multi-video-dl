@@ -1,12 +1,26 @@
 function normalizeThumbKey(rawUrl) {
   if (!rawUrl || typeof rawUrl !== "string") return "";
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return "";
   try {
-    const u = new URL(rawUrl);
+    const u = new URL(trimmed);
     const cleanPath = u.pathname.replace(/\.(jpg|jpeg|png|webp)$/i, "");
     return `${u.hostname}${cleanPath}`.toLowerCase();
   } catch {
-    return rawUrl.split("?")[0].replace(/\.(jpg|jpeg|png|webp)$/i, "").toLowerCase();
+    return trimmed.split(/[?#]/)[0].replace(/\.(jpg|jpeg|png|webp)$/i, "").toLowerCase();
   }
+}
+
+function safeBitrate(val) {
+  const n = Number(val);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+function isMp4Format(f) {
+  if (!f || typeof f !== "object" || typeof f.url !== "string" || !f.url) return false;
+  if (f.container === "mp4") return true;
+  if (f.container && f.container !== "mp4") return false;
+  return /\.mp4(?:$|[?#])/i.test(f.url);
 }
 
 function shortQualityLabel(url, isGif) {
@@ -24,12 +38,13 @@ function fullQualityLabel(url, bitrate, isGif) {
     const h = Number(m[2]);
     return `${Math.min(w, h)}p (${w}×${h})`;
   }
-  if (bitrate) return `${Math.round(bitrate / 1000)} kbps`;
+  const br = safeBitrate(bitrate);
+  if (br) return `${Math.round(br / 1000)} kbps`;
   return "MP4";
 }
 
 function parseFxTweet(tweetObj) {
-  if (!tweetObj) return null;
+  if (!tweetObj || typeof tweetObj !== "object") return null;
   const tweetId = String(tweetObj.id || "");
   const screenName = tweetObj.author?.screen_name || "x";
   const rawVideos = Array.isArray(tweetObj.media?.videos) ? tweetObj.media.videos : [];
@@ -37,19 +52,20 @@ function parseFxTweet(tweetObj) {
 
   for (let i = 0; i < rawVideos.length; i++) {
     const v = rawVideos[i];
+    if (!v || typeof v !== "object") continue;
     const isGif = v.type === "gif";
     const formats = Array.isArray(v.formats) ? v.formats : [];
     const mp4s = formats
-      .filter((f) => f && f.url && (f.container === "mp4" || f.url.includes(".mp4")))
-      .sort((a, b) => (Number(b.bitrate) || 0) - (Number(a.bitrate) || 0))
+      .filter(isMp4Format)
+      .sort((a, b) => safeBitrate(b.bitrate) - safeBitrate(a.bitrate))
       .map((f) => ({
         url: f.url,
-        bitrate: Number(f.bitrate) || 0,
+        bitrate: safeBitrate(f.bitrate),
         label: fullQualityLabel(f.url, f.bitrate, isGif),
         shortLabel: shortQualityLabel(f.url, isGif),
       }));
 
-    if (mp4s.length === 0 && v.url) {
+    if (mp4s.length === 0 && typeof v.url === "string" && v.url) {
       mp4s.push({
         url: v.url,
         bitrate: 0,
@@ -59,7 +75,8 @@ function parseFxTweet(tweetObj) {
     }
     if (mp4s.length === 0) continue;
 
-    const poster = v.thumbnail_url || "";
+    const poster = typeof v.thumbnail_url === "string" ? v.thumbnail_url : "";
+    const durSec = Number(v.duration);
     videos.push({
       tweetId,
       screenName,
@@ -67,7 +84,7 @@ function parseFxTweet(tweetObj) {
       thumbKey: normalizeThumbKey(poster),
       poster,
       isGif,
-      durationMs: Math.round((Number(v.duration) || 0) * 1000),
+      durationMs: Number.isFinite(durSec) && durSec > 0 ? Math.round(durSec * 1000) : 0,
       variants: mp4s,
     });
   }
@@ -142,4 +159,52 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   return false;
+});
+
+async function reinjectOpenTabs() {
+  if (!chrome.scripting?.executeScript || !chrome.tabs?.query) return;
+  try {
+    const tabs = await chrome.tabs.query({
+      url: ["https://x.com/*", "https://twitter.com/*"],
+    });
+    for (const tab of tabs) {
+      if (!tab.id || tab.discarded) continue;
+      try {
+        await chrome.scripting.insertCSS({
+          target: { tabId: tab.id },
+          files: ["styles.css"],
+        });
+      } catch {
+        // ignore tabs where CSS injection is disallowed
+      }
+      try {
+        await chrome.scripting.executeScript({
+          target: { tabId: tab.id },
+          files: ["inject_main.js"],
+          world: "MAIN",
+        });
+      } catch {
+        // ignore
+      }
+      try {
+        await chrome.scripting.executeScript({
+          target: { tabId: tab.id },
+          files: ["content.js"],
+          world: "ISOLATED",
+        });
+      } catch {
+        // ignore restricted/closing tabs
+      }
+    }
+  } catch {
+    // ignore
+  }
+}
+
+chrome.runtime.onInstalled.addListener(() => {
+  reinjectOpenTabs();
+});
+
+chrome.runtime.onStartup.addListener(() => {
+  reinjectOpenTabs();
 });
