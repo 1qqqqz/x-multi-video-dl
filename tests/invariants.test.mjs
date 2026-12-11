@@ -1210,3 +1210,108 @@ test("XDS 2026 DOM + Relay media_entities2: injects buttons with zero data-testi
   assert.ok(lastDl && lastDl.url === "https://video.twimg.com/vid/1280x720/hi.mp4", "must download quoted XDS video");
   inst.cleanup();
 });
+
+test("XDS screenshot: trims embedded reply composer below action bar and hides sticky XDS tab bar", async () => {
+  const doc = createFakeDom();
+
+  // Sticky XDS tab bar OUTSIDE <main> ("For you / Following / ...")
+  const stickyHdr = doc.createElement("div");
+  stickyHdr.className = "sticky top-0 z-20 x-page-header";
+  stickyHdr.style.position = "sticky";
+  stickyHdr.getBoundingClientRect = () => ({ left: 260, top: 0, right: 860, bottom: 53, width: 600, height: 53 });
+  const tabList = doc.createElement("div");
+  tabList.setAttribute("role", "tablist");
+  stickyHdr.appendChild(tabList);
+  doc.body.appendChild(stickyHdr);
+
+  // Focal XDS tweet <article> that extends 140px past action bar (embedded Relevant + Post your reply)
+  const main = doc.createElement("main");
+  const article = doc.createElement("article");
+  article.getBoundingClientRect = () => ({ left: 260, top: 60, right: 860, bottom: 520, width: 600, height: 460 });
+
+  const actionGroup = doc.createElement("div");
+  actionGroup.setAttribute("role", "group");
+  actionGroup.getBoundingClientRect = () => ({ left: 260, top: 340, right: 860, bottom: 376, width: 600, height: 36 });
+  const replyWrap = doc.createElement("div");
+  replyWrap.setAttribute("data-engagement-action", "reply");
+  actionGroup.appendChild(replyWrap);
+  article.appendChild(actionGroup);
+
+  const replyComposer = doc.createElement("div");
+  replyComposer.textContent = "Relevant · View quotes · Post your reply";
+  article.appendChild(replyComposer);
+
+  main.appendChild(article);
+  doc.body.appendChild(main);
+
+  let stickyHiddenDuringCapture = false;
+  let capturedCanvasH = 0;
+  const origCreate = doc.createElement.bind(doc);
+  doc.createElement = (tag) => {
+    const el = origCreate(tag);
+    if (tag === "canvas") {
+      el.getContext = () => ({
+        fillRect() {},
+        drawImage() {},
+      });
+      el.toBlob = (cb) => {
+        capturedCanvasH = el.height;
+        cb({ size: 4096 });
+      };
+      el.toDataURL = () => "data:image/png;base64,AA==";
+    }
+    return el;
+  };
+
+  const chromeMock = {
+    i18n: { getUILanguage: () => "en" },
+    runtime: {
+      id: "ext-shot-xds",
+      lastError: null,
+      sendMessage: (p, cb) => {
+        if (p.type === "CAPTURE_VISIBLE_TAB") {
+          stickyHiddenDuringCapture =
+            stickyHdr.style.visibility === "hidden" && stickyHdr.style.opacity === "0";
+          cb({ ok: true, dataUrl: "data:image/png;base64,AA==" });
+          return;
+        }
+        cb({ ok: true });
+      },
+    },
+  };
+
+  const inst = loadContentSandbox(doc, chromeMock);
+  inst.sandbox.Image = class FakeImage {
+    set src(_v) {
+      this.naturalWidth = 1280;
+      this.naturalHeight = 900;
+      setImmediate(() => this.onload && this.onload());
+    }
+  };
+  inst.sandbox.ClipboardItem = class FakeClipboardItem {
+    constructor(map) { this.map = map; }
+  };
+  inst.windowObj.scrollY = 0;
+  inst.windowObj.scrollX = 0;
+  inst.windowObj.scrollTo = () => {};
+  inst.windowObj.devicePixelRatio = 1;
+  inst.windowObj.getComputedStyle = (el) => ({
+    position: el.style?.position || "static",
+    backgroundColor: "#000000",
+    borderLeftWidth: "0",
+    borderRightWidth: "0",
+  });
+
+  const shotBtn = actionGroup.querySelector(".xmvdl-shot-btn");
+  assert.ok(shotBtn);
+  await shotBtn.dispatch("click");
+
+  assert.equal(stickyHiddenDuringCapture, true, "sticky XDS tab bar must be hidden during captureVisibleTab");
+  assert.equal(stickyHdr.style.visibility, "", "sticky XDS tab bar visibility must be restored after capture");
+  assert.equal(stickyHdr.style.opacity, "", "sticky XDS tab bar opacity must be restored after capture");
+  // Expected height: (actionGroup.bottom + 12 - article.top) + padCss*2 = (376 + 12 - 60) + 28 = 356px
+  // Without clamp it would be (520 - 60) + 28 = 488px (including reply composer!)
+  assert.equal(capturedCanvasH, 356, `canvas must trim below action bar (expected 356, got ${capturedCanvasH})`);
+
+  inst.cleanup();
+});

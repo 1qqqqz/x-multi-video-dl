@@ -1036,17 +1036,35 @@
     const hiddenNodes = [];
     const hideEl = (el) => {
       if (!el || el.dataset.__xmvdlHidden) return;
-      hiddenNodes.push([el, el.style.visibility]);
+      hiddenNodes.push([el, el.style.visibility, el.style.opacity]);
       el.dataset.__xmvdlHidden = "1";
       el.style.visibility = "hidden";
+      el.style.opacity = "0";
     };
     const restorePage = () => {
       while (hiddenNodes.length > 0) {
-        const [el, prev] = hiddenNodes.pop();
-        el.style.visibility = prev;
+        const [el, prevVis, prevOp] = hiddenNodes.pop();
+        el.style.visibility = prevVis ?? "";
+        el.style.opacity = prevOp ?? "";
         el.dataset.__xmvdlHidden = "";
       }
       window.scrollTo({ left: origScrollX, top: origScrollY, behavior: "instant" });
+    };
+
+    const getTargetBottomDocY = (target, isLong) => {
+      const r = target.getBoundingClientRect();
+      let bottom = r.bottom + window.scrollY;
+      if (!isLong) {
+        const bar = findTweetActionBar(target);
+        if (bar) {
+          const br = bar.getBoundingClientRect();
+          // On focal status pages X can embed "Relevant / View quotes" & "Post your reply" inside <article> below the action bar
+          if (br.height > 0 && r.bottom - br.bottom > 24) {
+            bottom = br.bottom + 12 + window.scrollY;
+          }
+        }
+      }
+      return bottom;
     };
 
     const hideChromeOverlays = (activeTargets) => {
@@ -1056,17 +1074,57 @@
           '[data-testid="DMDrawer"], [data-testid="GrokDrawer"], [data-testid="chat-drawer-root"], [data-testid="BottomBar"], [data-slot="xds-dock-window"], [data-base-ui-portal]'
         )
         .forEach(hideEl);
-      const primary = document.querySelector('[data-testid="primaryColumn"], main');
-      if (primary) {
-        for (const el of primary.querySelectorAll("div, header")) {
+
+      let colLeft = Infinity;
+      let colRight = -Infinity;
+      for (const t of activeTargets) {
+        if (!t?.isConnected) continue;
+        const trRect = t.getBoundingClientRect();
+        if (trRect.width > 0) {
+          colLeft = Math.min(colLeft, trRect.left);
+          colRight = Math.max(colRight, trRect.right);
+        }
+      }
+      const hasColBounds = Number.isFinite(colLeft) && Number.isFinite(colRight);
+      const overlapsTargetDom = (el) => activeTargets.some((t) => el.contains(t) || t.contains(el));
+
+      // Hide XDS sticky page headers (.x-page-header) and sticky tablist bars ("For you / Following / ...")
+      document.querySelectorAll('[class*="x-page-head"], [role="tablist"]').forEach((el) => {
+        let cur = el;
+        for (let depth = 0; depth < 4 && cur && cur !== document.body; depth++) {
+          if (overlapsTargetDom(cur)) break;
+          const st = window.getComputedStyle(cur);
+          if (st.position === "sticky" || st.position === "fixed") {
+            hideEl(cur);
+            break;
+          }
+          if (depth === 0 && (cur.className || "").toString().includes("x-page-head")) {
+            hideEl(cur);
+            break;
+          }
+          cur = cur.parentElement;
+        }
+      });
+
+      // Hide any sticky/fixed top bar overlapping the tweet column (whether inside or outside <main>)
+      const rootScope = document.body || document.documentElement;
+      if (rootScope) {
+        for (const el of rootScope.querySelectorAll("div, header, nav, section")) {
+          if (el.dataset.__xmvdlHidden) continue;
           const st = window.getComputedStyle(el);
           if (st.position !== "sticky" && st.position !== "fixed") continue;
           const r = el.getBoundingClientRect();
-          const overlaps = activeTargets.some((t) => el.contains(t) || t.contains(el));
-          if (r.top <= 10 && r.height > 20 && r.height < 140 && !overlaps) hideEl(el);
+          if (r.height <= 15 || r.height >= 180) continue;
+          if (r.top > 120 || r.bottom <= 0) continue;
+          if (overlapsTargetDom(el)) continue;
+          if (!hasColBounds || (r.right > colLeft + 20 && r.left < colRight - 20)) {
+            hideEl(el);
+          }
         }
       }
+
       for (const el of document.querySelectorAll("body > div div")) {
+        if (el.dataset.__xmvdlHidden) continue;
         if (window.getComputedStyle(el).position !== "fixed") continue;
         const r = el.getBoundingClientRect();
         if (r.width > 0 && r.width < 220 && r.height > 0 && r.height < 220 && r.right > window.innerWidth - 120 && r.bottom > window.innerHeight - 200) {
@@ -1077,6 +1135,14 @@
 
     try {
       const targets = [...initialTargets];
+      const firstTarget = targets[0];
+      const author = extractArticleAuthor(firstTarget);
+      const tid = getArticleTweetId(firstTarget) || Date.now();
+      const hasExplicitArticleDom = Boolean(
+        firstTarget.querySelector('[data-testid="twitterArticleReadView"], [data-testid="longformRichTextComponent"]') ||
+          window.location.pathname.includes("/article/")
+      );
+
       hideChromeOverlays(targets);
 
       const dpr = window.devicePixelRatio || 1;
@@ -1093,11 +1159,12 @@
         docLeft = Math.min(docLeft, r.left);
         docRight = Math.max(docRight, r.right);
         docTop = Math.min(docTop, r.top + window.scrollY);
-        docBottom = Math.max(docBottom, r.bottom + window.scrollY);
+        docBottom = Math.max(docBottom, getTargetBottomDocY(t, hasExplicitArticleDom));
       }
 
       const totalCssW = Math.max(1, Math.ceil(docRight - docLeft));
       let totalCssH = Math.max(1, Math.ceil(docBottom - docTop));
+      const isLongArticle = !isThreadMode && (hasExplicitArticleDom || totalCssH > 2200);
       const outScale = Math.min(dpr, MAX_CANVAS_H / Math.max(1, totalCssH + padCss * 2));
 
       let canvas = document.createElement("canvas");
@@ -1123,14 +1190,6 @@
         totalCssH = clampedH;
       };
 
-      const firstTarget = targets[0];
-      const author = extractArticleAuthor(firstTarget);
-      const tid = getArticleTweetId(firstTarget) || Date.now();
-      const isLongArticle =
-        !isThreadMode &&
-        (totalCssH > 2200 ||
-          Boolean(firstTarget.querySelector('[data-testid="twitterArticleReadView"], [data-testid="longformRichTextComponent"]')));
-
       const vh = window.innerHeight;
       let capturedCssY = 0;
       let sliceIndex = 0;
@@ -1145,15 +1204,15 @@
           if (lastArt?.isConnected) {
             for (const nextArt of walkThreadDir(lastArt, 1, 40 - targets.length, targets)) {
               targets.push(nextArt);
-              const newBottom = nextArt.getBoundingClientRect().bottom + window.scrollY;
+              const newBottom = getTargetBottomDocY(nextArt, false);
               if (newBottom > docBottom) {
                 docBottom = newBottom;
                 growCanvasIfNeeded(Math.ceil(docBottom - docTop));
               }
             }
           }
-          hideChromeOverlays(targets);
         }
+        hideChromeOverlays(targets);
 
         let regionTopInViewport;
         let regionLeftInViewport = docLeft;
